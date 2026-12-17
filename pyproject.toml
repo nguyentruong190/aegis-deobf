@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pushan-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for PUSHAN (sefcom/pushan) — trace-free deobfuscation of virtualization-obfuscated binaries"
 readme = "README.md"
 license = { text = "BSD-2-Clause" }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +129,19 @@ BUILTIN_SAMPLE_CATALOG: list[dict[str, str]] = [
     {"name": "tigress-large-scale", "obfuscator": "Tigress", "preset": "tigress", "notes": "1000 Tigress-virtualized benchmark binaries"},
 ]
 
+_REG_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,15}$")
+_PROTO_RE = re.compile(r"^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)\s*$")
+_SIM_TYPE_EXPRS: dict[str, str] = {
+    "void": "SimTypeBottom(label='void')",
+    "int": "SimTypeInt()",
+    "uint": "SimTypeInt(signed=False)",
+    "long": "SimTypeLong()",
+    "ulong": "SimTypeLong(signed=False)",
+    "char": "SimTypeChar()",
+    "double": "SimTypeDouble()",
+    "ptr": "SimTypePointer(SimTypeTop())",
+}
+
 
 def parse_addr(value: int | str) -> int:
     """Strictly parse a hex ('0x...') or decimal integer address."""
@@ -151,6 +165,50 @@ def parse_addr(value: int | str) -> int:
 
 def _parse_addr_list(items: list[int | str] | None) -> list[int]:
     return [parse_addr(x) for x in (items or [])]
+
+
+def _parse_prototype_expr(spec: str) -> str:
+    """Parse a concise prototype like 'int(int, ptr)' into an angr SimTypeFunction expression."""
+    match = _PROTO_RE.match(spec)
+    if not match:
+        raise ValueError(
+            f"Invalid main_func_prototype {spec!r}; expected 'ret(arg1, arg2, ...)' using types: {', '.join(_SIM_TYPE_EXPRS)}"
+        )
+    ret_key = match.group(1).strip().lower()
+    if ret_key not in _SIM_TYPE_EXPRS:
+        raise ValueError(f"Unsupported return type {ret_key!r}; expected one of: {', '.join(_SIM_TYPE_EXPRS)}")
+    raw_args = match.group(2).strip()
+    arg_exprs: list[str] = []
+    if raw_args and raw_args.lower() != "void":
+        for tok in raw_args.split(","):
+            arg_key = tok.strip().lower()
+            if arg_key not in _SIM_TYPE_EXPRS or arg_key == "void":
+                raise ValueError(f"Unsupported argument type {arg_key!r} in prototype {spec!r}")
+            arg_exprs.append(_SIM_TYPE_EXPRS[arg_key])
+    return f"SimTypeFunction([{', '.join(arg_exprs)}], {_SIM_TYPE_EXPRS[ret_key]})"
+
+
+def _build_hook_lines(hooks: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for idx, entry in enumerate(hooks):
+        if not isinstance(entry, dict) or "addr" not in entry:
+            raise ValueError(f"Hook #{idx} must be a dict with 'addr', got {entry!r}")
+        addr_int = parse_addr(entry["addr"])
+        if "library" in entry and "symbol" in entry:
+            lib = json.dumps(str(entry["library"]))
+            sym = json.dumps(str(entry["symbol"]))
+            method = "get_stub" if entry.get("use_stub", True) else "get"
+            lines.append(f"proj.hook({hex(addr_int)}, angr.SIM_LIBRARIES.get({lib}).{method}({sym}, proj.arch), replace=True)")
+        elif entry.get("stub") == "ReturnUnconstrained":
+            disp = json.dumps(str(entry.get("name", f"stub_{hex(addr_int)}")))
+            lines.append(
+                f"proj.hook({hex(addr_int)}, angr.SIM_PROCEDURES['stubs']['ReturnUnconstrained'](display_name={disp}), replace=True)"
+            )
+        else:
+            raise ValueError(
+                f"Hook #{idx} must specify ('library' + 'symbol') or ('stub': 'ReturnUnconstrained'), got {entry!r}"
+            )
+    return lines
 
 
 def list_samples(repo_dir: str | None = None, query: str | None = None) -> dict:
@@ -190,6 +248,59 @@ def list_samples(repo_dir: str | None = None, query: str | None = None) -> dict:
     return {"source": "builtin_catalog", "repo_dir": None, "count": len(filtered), "samples": filtered}
 
 
+def read_sample(
+    sample_name: str,
+    repo_dir: str | None = None,
+    file_kind: str = "script",
+    max_lines: int = 200,
+) -> dict[str, Any]:
+    """Read a sample script/decomp/file list from PUSHAN_REPO_DIR or return built-in reference info."""
+    name = sample_name.strip()
+    if not name or ".." in name or "/" in name or "\\" in name:
+        raise ValueError(f"Invalid sample_name: {sample_name!r}")
+    if file_kind not in ("script", "decomp", "list"):
+        raise ValueError(f"Invalid file_kind {file_kind!r}; expected 'script', 'decomp', or 'list'.")
+
+    cap = max(1, min(int(max_lines), 1000))
+    if repo_dir and (Path(repo_dir) / "samples" / name).is_dir():
+        sample_dir = Path(repo_dir) / "samples" / name
+        files = [
+            {"name": p.name, "size_bytes": p.stat().st_size}
+            for p in sorted(sample_dir.iterdir(), key=lambda x: x.name.lower())
+            if p.is_file()
+        ]
+        if file_kind == "list":
+            return {"source": "local_repo", "sample": name, "path": str(sample_dir), "files": files}
+
+        if file_kind == "script":
+            candidates = [sample_dir / "script.py", *sorted(sample_dir.glob("script*.py"))]
+        else:
+            candidates = [sample_dir / "last_decomp_result.c", sample_dir / "paper_decomp_result.c"]
+
+        target = next((c for c in candidates if c.is_file()), None)
+        if target is None:
+            raise FileNotFoundError(f"No matching {file_kind} file in {sample_dir}")
+        all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        return {
+            "source": "local_repo",
+            "sample": name,
+            "file": str(target),
+            "total_lines": len(all_lines),
+            "truncated": len(all_lines) > cap,
+            "content": "\n".join(all_lines[:cap]),
+        }
+
+    meta = next((entry for entry in BUILTIN_SAMPLE_CATALOG if entry["name"] == name), None)
+    if meta is None:
+        raise FileNotFoundError(f"Sample {name!r} not found in local repo or built-in catalog.")
+    return {
+        "source": "builtin_catalog",
+        **meta,
+        "github_url": f"https://github.com/sefcom/pushan/tree/main/samples/{name}",
+        "note": "Set PUSHAN_REPO_DIR to a local clone of sefcom/pushan to inspect local sample files directly.",
+    }
+
+
 def generate_pushan_script(
     binary_path: str,
     start_addr: int | str,
@@ -214,6 +325,10 @@ def generate_pushan_script(
     enable_verification: bool = True,
     stdin_hex: str | None = None,
     deobf_dump_path: str | None = None,
+    hooks: list[dict[str, Any]] | None = None,
+    load_win32api_definitions: bool = False,
+    main_func_prototype: str | None = None,
+    init_regs: dict[str, int | str] | None = None,
     recursion_limit: int = 20000,
     extra_options: dict[str, Any] | None = None,
 ) -> str:
@@ -256,6 +371,16 @@ def generate_pushan_script(
                 raise ValueError(f"prev_unroll_vm_addrs entries must be [vm_start, [end_addrs], vip_reg], got {entry!r}")
             parsed_unroll.append((parse_addr(entry[0]), _parse_addr_list(entry[1]), str(entry[2])))
 
+    parsed_regs: list[tuple[str, int]] = []
+    if init_regs:
+        for reg_name, reg_val in init_regs.items():
+            if not _REG_NAME_RE.match(reg_name):
+                raise ValueError(f"Invalid register name {reg_name!r}")
+            parsed_regs.append((reg_name, parse_addr(reg_val)))
+
+    proto_expr = _parse_prototype_expr(main_func_prototype) if main_func_prototype else None
+    hook_lines = _build_hook_lines(hooks) if hooks else []
+
     vm_kwargs: dict[str, Any] = dict(PRESETS[preset])
     if deobf_start_int is not None:
         vm_kwargs["deobfuscation_start_addr"] = deobf_start_int
@@ -295,37 +420,49 @@ def generate_pushan_script(
         "from angr.analyses.vm_deobfuscation.vm_deobfuscation import InputConcretizeEngine",
         "from angr.state_plugins.inspect import BP, BP_BEFORE",
         "from angr.storage.memory_mixins import DefaultListPagesMemory",
-        "",
-        f"sys.setrecursionlimit({max(1000, int(recursion_limit))})",
-        "os.makedirs('logs', exist_ok=True)",
-        "log_file = os.path.join('logs', time.strftime('%Y%m%d_%H%M%S') + '.log')",
-        "fh = logging.FileHandler(log_file)",
-        "fh.setLevel(logging.INFO)",
-        "fh.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))",
-        "for logger_name in ('angr.analyses.cfg.cfg_vm_deobfuscation', 'angr.analyses.vm_deobfuscation'):",
-        "    lg = logging.getLogger(logger_name)",
-        "    lg.setLevel(logging.INFO)",
-        "    lg.addHandler(fh)",
-        "",
-        f"BINARY_PATH = {json.dumps(binary_path)}",
-        f"MAIN_OPTS = {repr(main_opts)}",
-        "proj = angr.Project(",
-        "    BINARY_PATH,",
-        "    auto_load_libs=False,",
-        "    engine=InputConcretizeEngine,",
-        f"    selfmodifying_code={bool(selfmodifying_code)!r},",
-        "    main_opts=MAIN_OPTS,",
-        ")",
-        "angr.SimState._presets['default']._default_plugins['sym_memory'] = DefaultListPagesMemory",
-        "",
     ]
+    if proto_expr:
+        lines.append(
+            "from angr.sim_type import SimTypeBottom, SimTypeChar, SimTypeDouble, SimTypeFunction, "
+            "SimTypeInt, SimTypeLong, SimTypePointer, SimTypeTop"
+        )
 
+    lines.extend(
+        [
+            "",
+            f"sys.setrecursionlimit({max(1000, int(recursion_limit))})",
+            "os.makedirs('logs', exist_ok=True)",
+            "log_file = os.path.join('logs', time.strftime('%Y%m%d_%H%M%S') + '.log')",
+            "fh = logging.FileHandler(log_file)",
+            "fh.setLevel(logging.INFO)",
+            "fh.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))",
+            "for logger_name in ('angr.analyses.cfg.cfg_vm_deobfuscation', 'angr.analyses.vm_deobfuscation'):",
+            "    lg = logging.getLogger(logger_name)",
+            "    lg.setLevel(logging.INFO)",
+            "    lg.addHandler(fh)",
+            "",
+            f"BINARY_PATH = {json.dumps(binary_path)}",
+            f"MAIN_OPTS = {repr(main_opts)}",
+            "proj = angr.Project(",
+            "    BINARY_PATH,",
+            "    auto_load_libs=False,",
+            "    engine=InputConcretizeEngine,",
+            f"    selfmodifying_code={bool(selfmodifying_code)!r},",
+            "    main_opts=MAIN_OPTS,",
+            ")",
+            "angr.SimState._presets['default']._default_plugins['sym_memory'] = DefaultListPagesMemory",
+            "",
+        ]
+    )
+
+    if load_win32api_definitions:
+        lines.append("angr.procedures.definitions.load_win32api_definitions()")
     if deobf_dump_path:
         lines.append(f"proj.vm_deob_dump_path = {json.dumps(deobf_dump_path)}")
-
     if cc_cls_name:
         lines.append(f"proj.factory._default_cc = angr.calling_conventions.{cc_cls_name}")
 
+    lines.extend(hook_lines)
     lines.extend(
         [
             f"START_ADDR = {hex(start_addr_int)}",
@@ -338,6 +475,14 @@ def generate_pushan_script(
             "start_state.globals['replaced_asts_str'] = {}",
             "start_state.globals['skip_bt_insts'] = True",
             "",
+        ]
+    )
+
+    for reg_name, reg_val in parsed_regs:
+        lines.append(f"setattr(start_state.regs, {json.dumps(reg_name)}, {hex(reg_val)})")
+
+    lines.extend(
+        [
             "actual_sp = start_state.solver.eval(start_state.regs.sp)",
             "start_state.regs.sp = start_state.solver.BVS('precon_sp', proj.arch.bits)",
             "start_state.preconstrainer.preconstrain(actual_sp, start_state.regs.sp)",
@@ -388,6 +533,12 @@ def generate_pushan_script(
     else:
         lines.append("cfg_fast_graph = None")
 
+    if proto_expr:
+        lines.append(f"decomp_main_func_prototype = {proto_expr}")
+        proto_kwarg = "    decomp_main_func_prototype=decomp_main_func_prototype,"
+    else:
+        proto_kwarg = None
+
     lines.extend(
         [
             "",
@@ -402,6 +553,7 @@ def generate_pushan_script(
             "    cfg_fast_graph=cfg_fast_graph,",
             "    vm_start_addr=VM_START_ADDR,",
             "    verification_state=verification_state,",
+            *([proto_kwarg] if proto_kwarg else []),
             "    **vm_options,",
             ")",
             "print('[*] PUSHAN deobfuscation finished')",

@@ -1,8 +1,11 @@
-"""Async subprocess job runner and CFG evaluation bridge for PUSHAN."""
+"""Async subprocess job runner, persistence, and CFG evaluation bridge for PUSHAN."""
 
 from __future__ import annotations
 
+import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -13,7 +16,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from .config import PushanConfig, detect_environment, load_config, win_to_wsl_path
-from .dump_reader import parse_eval_output
+from .dump_reader import parse_eval_output, parse_pushan_progress
 from .script_gen import generate_pushan_script
 
 
@@ -25,7 +28,7 @@ class JobRecord:
     kind: str
     backend: str
     workdir: Path
-    script_path: Path
+    script_path: Path | None
     command: list[str]
     log_path: Path
     timeout_sec: int
@@ -35,14 +38,80 @@ class JobRecord:
     status: str = "running"
     container_name: str | None = None
     error: str | None = None
+    eval_metrics: dict[str, Any] | None = None
     _proc: subprocess.Popen | None = field(default=None, repr=False)
     _cancel_requested: bool = field(default=False, repr=False)
+    _done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "kind": self.kind,
+            "backend": self.backend,
+            "workdir": str(self.workdir),
+            "script_path": str(self.script_path) if self.script_path else None,
+            "command": self.command,
+            "log_path": str(self.log_path),
+            "timeout_sec": self.timeout_sec,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "exit_code": self.exit_code,
+            "status": self.status,
+            "container_name": self.container_name,
+            "error": self.error,
+            "eval_metrics": self.eval_metrics,
+        }
+
+    @classmethod
+    def from_meta_dict(cls, data: dict[str, Any]) -> JobRecord:
+        status = str(data.get("status", "unknown"))
+        if status == "running":
+            status = "interrupted"
+        rec = cls(
+            job_id=str(data["job_id"]),
+            kind=str(data.get("kind", "deobfuscate")),
+            backend=str(data.get("backend", "local")),
+            workdir=Path(data["workdir"]),
+            script_path=Path(data["script_path"]) if data.get("script_path") else None,
+            command=list(data.get("command") or []),
+            log_path=Path(data["log_path"]),
+            timeout_sec=int(data.get("timeout_sec", 1800)),
+            started_at=float(data.get("started_at", 0.0)),
+            finished_at=float(data["finished_at"]) if data.get("finished_at") is not None else None,
+            exit_code=int(data["exit_code"]) if data.get("exit_code") is not None else None,
+            status=status,
+            container_name=data.get("container_name"),
+            error=data.get("error") or ("Process interrupted when server restarted." if status == "interrupted" else None),
+            eval_metrics=data.get("eval_metrics"),
+        )
+        rec._done_event.set()
+        return rec
 
 
-def _tail_text(path: Path, max_lines: int) -> str:
+def _tail_text(path: Path, max_lines: int, max_bytes: int = 262144) -> str:
+    """Read the last N lines of a log file in O(tail_bytes) by seeking from EOF."""
     if not path.is_file() or max_lines <= 0:
         return ""
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    chunk_size = 65536
+    chunks: list[bytes] = []
+    bytes_read = 0
+    nl_count = 0
+
+    with path.open("rb") as fp:
+        fp.seek(0, os.SEEK_END)
+        pos = fp.tell()
+        while pos > 0 and bytes_read < max_bytes and nl_count <= max_lines:
+            step = min(chunk_size, pos, max_bytes - bytes_read)
+            pos -= step
+            fp.seek(pos)
+            buf = fp.read(step)
+            chunks.append(buf)
+            bytes_read += len(buf)
+            nl_count += buf.count(b"\n")
+
+    raw = b"".join(reversed(chunks))
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
     return "\n".join(lines[-max_lines:])
 
 
@@ -63,13 +132,62 @@ def _discover_artifacts(workdir: Path) -> dict[str, Any]:
     return artifacts
 
 
+def _popen_session_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
 class JobManager:
-    """Manages background PUSHAN deobfuscation jobs across local, Docker, and WSL backends."""
+    """Manages background PUSHAN deobfuscation and evaluation jobs across local, Docker, and WSL."""
 
     def __init__(self, config: PushanConfig | None = None) -> None:
         self.config = config or load_config()
         self._jobs: dict[str, JobRecord] = {}
         self._lock = threading.Lock()
+        self._load_persisted_jobs()
+
+    def _load_persisted_jobs(self) -> None:
+        jobs_root = self.config.resolved_jobs_dir()
+        loaded: list[JobRecord] = []
+        for meta_file in jobs_root.glob("*/job_meta.json"):
+            try:
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                loaded.append(JobRecord.from_meta_dict(data))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        loaded.sort(key=lambda r: r.started_at)
+        for rec in loaded:
+            self._jobs[rec.job_id] = rec
+
+    @staticmethod
+    def _save_meta(record: JobRecord) -> None:
+        meta_path = record.workdir / "job_meta.json"
+        tmp_path = record.workdir / "job_meta.json.tmp"
+        try:
+            tmp_path.write_text(json.dumps(record.to_meta_dict(), indent=2), encoding="utf-8")
+            tmp_path.replace(meta_path)
+        except OSError:
+            pass
+
+    def _check_concurrency_limit(self) -> None:
+        with self._lock:
+            active = [r.job_id for r in self._jobs.values() if r.status == "running"]
+        if len(active) >= self.config.max_concurrent_jobs:
+            raise RuntimeError(
+                f"Max concurrent jobs ({self.config.max_concurrent_jobs}) reached; active: {', '.join(active)}"
+            )
+
+    def resolve_job_workdir(self, path_or_job_id: str) -> str:
+        """Resolve a job_id to its workdir if matched; otherwise return input path unchanged."""
+        with self._lock:
+            rec = self._jobs.get(path_or_job_id)
+        if rec is not None:
+            return str(rec.workdir)
+        candidate = self.config.resolved_jobs_dir() / path_or_job_id
+        if candidate.is_dir():
+            return str(candidate)
+        return path_or_job_id
 
     def resolve_backend(self, requested: str | None = None) -> str:
         chosen = (requested or self.config.backend or "auto").strip().lower()
@@ -87,6 +205,19 @@ class JobManager:
             )
         return str(effective)
 
+    def _docker_base_args(self, container_name: str | None = None) -> list[str]:
+        cmd = ["docker", "run", "--rm"]
+        if container_name:
+            cmd.extend(["--name", container_name])
+        if self.config.docker_memory:
+            cmd.extend(["--memory", self.config.docker_memory])
+        if self.config.docker_cpus:
+            cmd.extend(["--cpus", self.config.docker_cpus])
+        if self.config.docker_network:
+            cmd.extend(["--network", self.config.docker_network])
+        cmd.extend(["-e", "PYTHONUNBUFFERED=1"])
+        return cmd
+
     def _build_script_command(
         self,
         backend: str,
@@ -97,7 +228,7 @@ class JobManager:
     ) -> list[str]:
         if backend == "local":
             py_exe = self.config.pushan_python or sys.executable
-            return [py_exe, str(script_path)]
+            return [py_exe, "-u", str(script_path)]
 
         if backend == "wsl":
             py_exe = self.config.pushan_python or "/opt/pushan/bin/python"
@@ -108,28 +239,23 @@ class JobManager:
                 "--cd",
                 win_to_wsl_path(str(workdir)),
                 "--",
+                "env",
+                "PYTHONUNBUFFERED=1",
                 py_exe,
+                "-u",
                 win_to_wsl_path(str(script_path)),
             ]
 
         if backend == "docker":
-            cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "--name",
-                container_name or f"pushan-{workdir.name}",
-                "-v",
-                f"{workdir}:/work",
-                "-w",
-                "/work",
-            ]
-            if binary_path is not None:
-                cmd.extend(["-v", f"{binary_path.parent}:/target:ro"])
+            cmd = self._docker_base_args(container_name or f"pushan-{workdir.name}")
+            resolved_work = workdir.resolve()
+            cmd.extend(["-v", f"{resolved_work}:/work", "-w", "/work"])
+            if binary_path is not None and binary_path.parent.resolve() != resolved_work:
+                cmd.extend(["-v", f"{binary_path.parent.resolve()}:/target:ro"])
             py_exe = self.config.pushan_python or "/opt/pushan/bin/python"
             if not py_exe.startswith("/"):
                 py_exe = "/opt/pushan/bin/python"
-            cmd.extend([self.config.docker_image, py_exe, script_path.name])
+            cmd.extend([self.config.docker_image, py_exe, "-u", script_path.name])
             return cmd
 
         raise ValueError(f"Unsupported backend: {backend}")
@@ -164,9 +290,18 @@ class JobManager:
                 record.finished_at = time.time()
         finally:
             try:
+                log_fp.flush()
                 log_fp.close()
             except OSError:
                 pass
+            if record.kind == "evaluate":
+                try:
+                    raw_out = record.log_path.read_text(encoding="utf-8", errors="replace")
+                    record.eval_metrics = parse_eval_output(raw_out)
+                except OSError:
+                    pass
+            self._save_meta(record)
+            record._done_event.set()
 
     @staticmethod
     def _kill_backend_process(record: JobRecord) -> None:
@@ -182,14 +317,33 @@ class JobManager:
                 pass
         proc = record._proc
         if proc and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
+            if os.name == "nt":
                 try:
-                    proc.kill()
-                except OSError:
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
                     pass
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
 
     def start_deobfuscation(
         self,
@@ -200,17 +354,16 @@ class JobManager:
         vsp_reg: str | None = None,
         backend: str | None = None,
         timeout_sec: int = 1800,
+        wait_sec: float = 0.0,
+        run_in_source_dir: bool = False,
         script_override: str | None = None,
         existing_script_path: str | None = None,
         script_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Create an isolated job directory, write script.py, and launch PUSHAN asynchronously."""
+        """Create a job directory, write/reuse script.py, launch PUSHAN, and optionally wait briefly."""
+        self._check_concurrency_limit()
         chosen_backend = self.resolve_backend(backend)
         job_id = uuid.uuid4().hex[:12]
-        workdir = self.config.resolved_jobs_dir() / job_id
-        workdir.mkdir(parents=True, exist_ok=True)
-        script_path = workdir / "script.py"
-        log_path = workdir / "mcp_run.log"
 
         resolved_bin: Path | None = None
         if binary_path:
@@ -222,37 +375,54 @@ class JobManager:
             src_script = Path(existing_script_path).resolve()
             if not src_script.is_file():
                 raise FileNotFoundError(f"Existing script not found: {existing_script_path}")
-            shutil.copy2(src_script, script_path)
-        elif script_override:
-            script_path.write_text(script_override, encoding="utf-8")
-        else:
-            if resolved_bin is None or start_addr is None:
-                raise ValueError("Provide binary_path and start_addr (or existing_script_path / script_override).")
-            if chosen_backend == "docker":
-                script_bin = f"/target/{resolved_bin.name}"
-            elif chosen_backend == "wsl":
-                script_bin = win_to_wsl_path(str(resolved_bin))
+            if run_in_source_dir:
+                workdir = src_script.parent
+                script_path = src_script
             else:
-                script_bin = str(resolved_bin)
+                workdir = self.config.resolved_jobs_dir() / job_id
+                workdir.mkdir(parents=True, exist_ok=True)
+                script_path = workdir / "script.py"
+                shutil.copy2(src_script, script_path)
+        else:
+            workdir = self.config.resolved_jobs_dir() / job_id
+            workdir.mkdir(parents=True, exist_ok=True)
+            script_path = workdir / "script.py"
+            if script_override:
+                script_path.write_text(script_override, encoding="utf-8")
+            else:
+                if resolved_bin is None or start_addr is None:
+                    raise ValueError("Provide binary_path and start_addr (or existing_script_path / script_override).")
+                if chosen_backend == "docker":
+                    script_bin = (
+                        f"/work/{resolved_bin.name}"
+                        if resolved_bin.parent.resolve() == workdir.resolve()
+                        else f"/target/{resolved_bin.name}"
+                    )
+                elif chosen_backend == "wsl":
+                    script_bin = win_to_wsl_path(str(resolved_bin))
+                else:
+                    script_bin = str(resolved_bin)
 
-            kwargs = dict(script_kwargs or {})
-            if chosen_backend == "docker" and kwargs.get("deobf_dump_path"):
-                kwargs["deobf_dump_path"] = Path(str(kwargs["deobf_dump_path"])).name
-            elif chosen_backend == "wsl" and kwargs.get("deobf_dump_path"):
-                kwargs["deobf_dump_path"] = win_to_wsl_path(str(kwargs["deobf_dump_path"]))
+                kwargs = dict(script_kwargs or {})
+                if chosen_backend == "docker" and kwargs.get("deobf_dump_path"):
+                    kwargs["deobf_dump_path"] = Path(str(kwargs["deobf_dump_path"])).name
+                elif chosen_backend == "wsl" and kwargs.get("deobf_dump_path"):
+                    kwargs["deobf_dump_path"] = win_to_wsl_path(str(kwargs["deobf_dump_path"]))
 
-            script_text = generate_pushan_script(
-                script_bin,
-                start_addr,
-                preset=preset,
-                vsp_reg=vsp_reg,
-                **kwargs,
-            )
-            script_path.write_text(script_text, encoding="utf-8")
+                script_text = generate_pushan_script(
+                    script_bin,
+                    start_addr,
+                    preset=preset,
+                    vsp_reg=vsp_reg,
+                    **kwargs,
+                )
+                script_path.write_text(script_text, encoding="utf-8")
 
+        log_path = workdir / f"mcp_run_{job_id}.log" if run_in_source_dir else workdir / "mcp_run.log"
         container_name = f"pushan-{job_id}" if chosen_backend == "docker" else None
         cmd = self._build_script_command(chosen_backend, workdir, script_path, resolved_bin, container_name)
 
+        child_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
         log_fp = log_path.open("w", encoding="utf-8", errors="replace")
         try:
             proc = subprocess.Popen(
@@ -262,6 +432,8 @@ class JobManager:
                 stderr=subprocess.STDOUT,
                 text=True,
                 shell=False,
+                env=child_env,
+                **_popen_session_kwargs(),
             )
         except Exception:
             log_fp.close()
@@ -282,9 +454,14 @@ class JobManager:
         )
         with self._lock:
             self._jobs[job_id] = record
+        self._save_meta(record)
 
         watcher = threading.Thread(target=self._watch_job, args=(record, log_fp), daemon=True)
         watcher.start()
+
+        bounded_wait = max(0.0, min(float(wait_sec), 60.0))
+        if bounded_wait > 0 and record._done_event.wait(timeout=bounded_wait):
+            return self.get_status(job_id)
 
         return {
             "job_id": job_id,
@@ -298,13 +475,13 @@ class JobManager:
         }
 
     def get_status(self, job_id: str, tail_lines: int = 80) -> dict[str, Any]:
-        """Return live status, elapsed time, log tail, and output artifacts for a job."""
+        """Return live status, stage progress, log tail, and output artifacts for a job."""
         with self._lock:
             record = self._jobs.get(job_id)
             if record is None:
                 raise KeyError(f"Unknown job_id: {job_id}")
             end_time = record.finished_at or time.time()
-            snapshot = {
+            snapshot: dict[str, Any] = {
                 "job_id": record.job_id,
                 "kind": record.kind,
                 "backend": record.backend,
@@ -312,13 +489,102 @@ class JobManager:
                 "exit_code": record.exit_code,
                 "elapsed_sec": round(end_time - record.started_at, 2),
                 "workdir": str(record.workdir),
-                "script_path": str(record.script_path),
+                "script_path": str(record.script_path) if record.script_path else None,
                 "log_path": str(record.log_path),
                 "error": record.error,
             }
-        snapshot["log_tail"] = _tail_text(Path(snapshot["log_path"]), tail_lines)
-        snapshot["artifacts"] = _discover_artifacts(Path(snapshot["workdir"]))
+            if record.eval_metrics is not None:
+                snapshot["eval_metrics"] = record.eval_metrics
+
+        log_tail = _tail_text(Path(snapshot["log_path"]), tail_lines)
+        artifacts = _discover_artifacts(Path(snapshot["workdir"]))
+        snapshot["log_tail"] = log_tail
+        snapshot["artifacts"] = artifacts
+
+        if snapshot["kind"] == "deobfuscate":
+            pushan_logs = artifacts.get("pushan_logs") or []
+            if pushan_logs:
+                progress_src = _tail_text(Path(pushan_logs[-1]), 400) + "\n" + log_tail
+            else:
+                progress_src = log_tail
+            snapshot["progress"] = parse_pushan_progress(progress_src)
+
         return snapshot
+
+    def list_jobs(self, status_filter: str | None = None, limit: int = 30) -> dict[str, Any]:
+        """List tracked and persisted jobs sorted newest first."""
+        cap = max(1, min(int(limit), 200))
+        with self._lock:
+            all_recs = sorted(self._jobs.values(), key=lambda r: r.started_at, reverse=True)
+            active_count = sum(1 for r in all_recs if r.status == "running")
+            filtered = [
+                r for r in all_recs if status_filter is None or r.status == status_filter.strip().lower()
+            ]
+            items = [
+                {
+                    "job_id": r.job_id,
+                    "kind": r.kind,
+                    "backend": r.backend,
+                    "status": r.status,
+                    "exit_code": r.exit_code,
+                    "elapsed_sec": round((r.finished_at or time.time()) - r.started_at, 2),
+                    "workdir": str(r.workdir),
+                    "error": r.error,
+                }
+                for r in filtered[:cap]
+            ]
+        return {
+            "total_jobs": len(all_recs),
+            "active_jobs": active_count,
+            "max_concurrent_jobs": self.config.max_concurrent_jobs,
+            "returned": len(items),
+            "jobs": items,
+        }
+
+    def cleanup_jobs(
+        self,
+        *,
+        older_than_hours: float | None = None,
+        job_ids: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Delete finished job workdirs inside jobs_dir while preserving running jobs."""
+        jobs_root = self.config.resolved_jobs_dir().resolve()
+        now = time.time()
+        id_set = set(job_ids) if job_ids is not None else None
+        cutoff_sec = older_than_hours * 3600.0 if older_than_hours is not None else None
+
+        removed: list[str] = []
+        skipped_running: list[str] = []
+        skipped_external: list[str] = []
+
+        with self._lock:
+            candidates = list(self._jobs.values())
+
+        for rec in candidates:
+            if id_set is not None and rec.job_id not in id_set:
+                continue
+            if cutoff_sec is not None and (now - rec.started_at) < cutoff_sec:
+                continue
+            if rec.status == "running":
+                skipped_running.append(rec.job_id)
+                continue
+            if rec.workdir.resolve().parent != jobs_root:
+                skipped_external.append(rec.job_id)
+                continue
+            removed.append(rec.job_id)
+            if not dry_run:
+                shutil.rmtree(rec.workdir, ignore_errors=True)
+                with self._lock:
+                    self._jobs.pop(rec.job_id, None)
+
+        return {
+            "dry_run": dry_run,
+            "removed": removed,
+            "removed_count": len(removed),
+            "skipped_running": skipped_running,
+            "skipped_external": skipped_external,
+        }
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         """Terminate a running job (and remove its Docker container if applicable)."""
@@ -342,40 +608,28 @@ class JobManager:
                 record.finished_at = time.time()
                 if record._proc:
                     record.exit_code = record._proc.poll()
+            self._save_meta(record)
+            record._done_event.set()
 
         return {"job_id": job_id, "status": record.status, "cancelled": True}
 
-    def evaluate_cfg(
+    def _build_eval_command(
         self,
-        *,
-        original_binary_path: str,
-        deobfuscated_pickle_path: str,
-        function_addr: int | str,
-        func_names_path: str | None = None,
-        timeout_sec: int = 600,
-        cores: int = 1,
-        debug: bool = False,
-        backend: str | None = None,
-    ) -> dict[str, Any]:
-        """Run pushan-eval synchronously and return parsed CFG similarity metrics."""
-        orig_bin = Path(original_binary_path).resolve()
-        pickle_file = Path(deobfuscated_pickle_path).resolve()
-        if not orig_bin.is_file():
-            raise FileNotFoundError(f"Original binary not found: {original_binary_path}")
-        if not pickle_file.is_file():
-            raise FileNotFoundError(f"Deobfuscated pickle not found: {deobfuscated_pickle_path}")
-
-        names_file = Path(func_names_path).resolve() if func_names_path else None
-        if names_file and not names_file.is_file():
-            raise FileNotFoundError(f"func_names_path not found: {func_names_path}")
-
-        chosen_backend = self.resolve_backend(backend)
-        addr_str = hex(function_addr) if isinstance(function_addr, int) else str(function_addr).strip()
-
+        chosen_backend: str,
+        orig_bin: Path,
+        pickle_file: Path,
+        names_file: Path | None,
+        addr_str: str,
+        timeout_sec: int,
+        cores: int,
+        debug: bool,
+        container_name: str | None = None,
+    ) -> list[str]:
         if chosen_backend == "local":
             eval_py = self.config.eval_python or self.config.pushan_python or sys.executable
             cmd = [
                 eval_py,
+                "-u",
                 "-m",
                 "pushan_eval",
                 "--original_binary_path",
@@ -393,9 +647,9 @@ class JobManager:
                 cmd.extend(["--func-names-path", str(names_file)])
             if debug:
                 cmd.append("--debug")
-            cwd = str(pickle_file.parent)
+            return cmd
 
-        elif chosen_backend == "wsl":
+        if chosen_backend == "wsl":
             eval_py = self.config.eval_python or "/opt/eval/bin/python"
             cmd = [
                 "wsl",
@@ -404,7 +658,10 @@ class JobManager:
                 "--cd",
                 win_to_wsl_path(str(pickle_file.parent)),
                 "--",
+                "env",
+                "PYTHONUNBUFFERED=1",
                 eval_py,
+                "-u",
                 "-m",
                 "pushan_eval",
                 "--original_binary_path",
@@ -422,31 +679,37 @@ class JobManager:
                 cmd.extend(["--func-names-path", win_to_wsl_path(str(names_file))])
             if debug:
                 cmd.append("--debug")
-            cwd = str(pickle_file.parent)
+            return cmd
 
-        elif chosen_backend == "docker":
+        if chosen_backend == "docker":
             eval_py = self.config.eval_python if self.config.eval_python.startswith("/") else "/opt/eval/bin/python"
-            cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "-v",
-                f"{orig_bin.parent}:/orig:ro",
-                "-v",
-                f"{pickle_file.parent}:/work",
-                "-w",
-                "/work",
-            ]
+            cmd = self._docker_base_args(container_name)
+            mount_map: dict[Path, str] = {pickle_file.parent.resolve(): "/work"}
+            cmd.extend(["-v", f"{pickle_file.parent.resolve()}:/work", "-w", "/work"])
+
+            orig_dir = orig_bin.parent.resolve()
+            if orig_dir not in mount_map:
+                mount_map[orig_dir] = "/orig"
+                cmd.extend(["-v", f"{orig_dir}:/orig:ro"])
+            orig_cpath = f"{mount_map[orig_dir]}/{orig_bin.name}"
+
+            names_cpath = None
             if names_file:
-                cmd.extend(["-v", f"{names_file.parent}:/meta:ro"])
+                names_dir = names_file.parent.resolve()
+                if names_dir not in mount_map:
+                    mount_map[names_dir] = "/meta"
+                    cmd.extend(["-v", f"{names_dir}:/meta:ro"])
+                names_cpath = f"{mount_map[names_dir]}/{names_file.name}"
+
             cmd.extend(
                 [
                     self.config.docker_image,
                     eval_py,
+                    "-u",
                     "-m",
                     "pushan_eval",
                     "--original_binary_path",
-                    f"/orig/{orig_bin.name}",
+                    orig_cpath,
                     "--deobfuscated_pickle_path",
                     f"/work/{pickle_file.name}",
                     "--function_addr",
@@ -457,20 +720,108 @@ class JobManager:
                     str(max(1, int(cores))),
                 ]
             )
-            if names_file:
-                cmd.extend(["--func-names-path", f"/meta/{names_file.name}"])
+            if names_cpath:
+                cmd.extend(["--func-names-path", names_cpath])
             if debug:
                 cmd.append("--debug")
-            cwd = str(pickle_file.parent)
-        else:
-            raise ValueError(f"Unsupported backend: {chosen_backend}")
+            return cmd
 
+        raise ValueError(f"Unsupported backend: {chosen_backend}")
+
+    def evaluate_cfg(
+        self,
+        *,
+        original_binary_path: str,
+        deobfuscated_pickle_path: str,
+        function_addr: int | str,
+        func_names_path: str | None = None,
+        timeout_sec: int = 600,
+        cores: int = 1,
+        debug: bool = False,
+        backend: str | None = None,
+        async_mode: bool = False,
+    ) -> dict[str, Any]:
+        """Run pushan-eval synchronously or as a tracked background job."""
+        orig_bin = Path(original_binary_path).resolve()
+        pickle_file = Path(deobfuscated_pickle_path).resolve()
+        if not orig_bin.is_file():
+            raise FileNotFoundError(f"Original binary not found: {original_binary_path}")
+        if not pickle_file.is_file():
+            raise FileNotFoundError(f"Deobfuscated pickle not found: {deobfuscated_pickle_path}")
+
+        names_file = Path(func_names_path).resolve() if func_names_path else None
+        if names_file and not names_file.is_file():
+            raise FileNotFoundError(f"func_names_path not found: {func_names_path}")
+
+        chosen_backend = self.resolve_backend(backend)
+        addr_str = hex(function_addr) if isinstance(function_addr, int) else str(function_addr).strip()
+        cwd = str(pickle_file.parent)
+
+        if async_mode:
+            self._check_concurrency_limit()
+            job_id = uuid.uuid4().hex[:12]
+            workdir = self.config.resolved_jobs_dir() / job_id
+            workdir.mkdir(parents=True, exist_ok=True)
+            log_path = workdir / "mcp_run.log"
+            container_name = f"pushan-eval-{job_id}" if chosen_backend == "docker" else None
+            cmd = self._build_eval_command(
+                chosen_backend, orig_bin, pickle_file, names_file, addr_str, timeout_sec, cores, debug, container_name
+            )
+            child_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+            log_fp = log_path.open("w", encoding="utf-8", errors="replace")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    shell=False,
+                    env=child_env,
+                    **_popen_session_kwargs(),
+                )
+            except Exception:
+                log_fp.close()
+                raise
+
+            record = JobRecord(
+                job_id=job_id,
+                kind="evaluate",
+                backend=chosen_backend,
+                workdir=workdir,
+                script_path=None,
+                command=cmd,
+                log_path=log_path,
+                timeout_sec=max(30, int(timeout_sec) + 30),
+                started_at=time.time(),
+                container_name=container_name,
+                _proc=proc,
+            )
+            with self._lock:
+                self._jobs[job_id] = record
+            self._save_meta(record)
+            watcher = threading.Thread(target=self._watch_job, args=(record, log_fp), daemon=True)
+            watcher.start()
+            return {
+                "job_id": job_id,
+                "kind": "evaluate",
+                "status": record.status,
+                "backend": chosen_backend,
+                "workdir": str(workdir),
+                "log_path": str(log_path),
+                "command": cmd,
+            }
+
+        cmd = self._build_eval_command(
+            chosen_backend, orig_bin, pickle_file, names_file, addr_str, timeout_sec, cores, debug
+        )
         proc = subprocess.run(
             cmd,
             cwd=cwd,
             capture_output=True,
             text=True,
             timeout=max(30, int(timeout_sec) + 30),
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
             check=False,
         )
         metrics = parse_eval_output(proc.stdout)

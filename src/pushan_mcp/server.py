@@ -12,7 +12,7 @@ from .binary_info import inspect_binary
 from .config import detect_environment, load_config
 from .dump_reader import inspect_deobf_dump, read_decompiled_result
 from .runner import JobManager
-from .script_gen import generate_pushan_script, list_samples
+from .script_gen import generate_pushan_script, list_samples, read_sample
 
 mcp = MCPServer("pushan-mcp", version=__version__)
 _CONFIG = load_config()
@@ -24,14 +24,18 @@ def _err(exc: Exception) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_health() -> dict[str, Any]:
-    """Check PUSHAN environment readiness across local Python, Docker, and WSL backends."""
-    return detect_environment(_CONFIG)
+def pushan_health(refresh: bool = False) -> dict[str, Any]:
+    """Check PUSHAN environment readiness (cached 30s unless refresh=True) and active job counts."""
+    env = detect_environment(_CONFIG, refresh=refresh)
+    jobs_summary = _JOBS.list_jobs(limit=1)
+    env["active_jobs"] = jobs_summary["active_jobs"]
+    env["total_jobs"] = jobs_summary["total_jobs"]
+    return env
 
 
 @mcp.tool()
 def pushan_inspect_binary(binary_path: str, entropy_threshold: float = 5.0) -> dict[str, Any]:
-    """Inspect a PE/ELF binary or memory dump, reporting sections, entropy, and PUSHAN preset hints."""
+    """Inspect a PE/ELF binary or memory dump: sections, entropy, exports, TLS callbacks, and preset hints."""
     try:
         return inspect_binary(binary_path, entropy_threshold=entropy_threshold)
     except Exception as exc:
@@ -43,6 +47,15 @@ def pushan_list_samples(query: str | None = None) -> dict[str, Any]:
     """List available PUSHAN samples from PUSHAN_REPO_DIR or the built-in upstream catalog."""
     try:
         return list_samples(repo_dir=_CONFIG.repo_dir or None, query=query)
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def pushan_read_sample(sample_name: str, file_kind: str = "script", max_lines: int = 200) -> dict[str, Any]:
+    """Read a sample script, reference decompilation, or file listing from PUSHAN_REPO_DIR or catalog."""
+    try:
+        return read_sample(sample_name, repo_dir=_CONFIG.repo_dir or None, file_kind=file_kind, max_lines=max_lines)
     except Exception as exc:
         return _err(exc)
 
@@ -71,6 +84,10 @@ def pushan_generate_script(
     enable_verification: bool = True,
     stdin_hex: str | None = None,
     deobf_dump_path: str | None = None,
+    hooks: list[dict[str, Any]] | None = None,
+    load_win32api_definitions: bool = False,
+    main_func_prototype: str | None = None,
+    init_regs: dict[str, str] | None = None,
     extra_options: dict[str, Any] | None = None,
     output_script_path: str | None = None,
 ) -> dict[str, Any]:
@@ -99,6 +116,10 @@ def pushan_generate_script(
             enable_verification=enable_verification,
             stdin_hex=stdin_hex,
             deobf_dump_path=deobf_dump_path,
+            hooks=hooks,
+            load_win32api_definitions=load_win32api_definitions,
+            main_func_prototype=main_func_prototype,
+            init_regs=init_regs,
             extra_options=extra_options,
         )
         saved_to = None
@@ -141,13 +162,19 @@ def pushan_deobfuscate(
     enable_verification: bool = True,
     stdin_hex: str | None = None,
     deobf_dump_path: str | None = None,
+    hooks: list[dict[str, Any]] | None = None,
+    load_win32api_definitions: bool = False,
+    main_func_prototype: str | None = None,
+    init_regs: dict[str, str] | None = None,
     extra_options: dict[str, Any] | None = None,
     existing_script_path: str | None = None,
+    run_in_source_dir: bool = False,
     script_override: str | None = None,
     backend: str | None = None,
     timeout_sec: int = 1800,
+    wait_sec: float = 0.0,
 ) -> dict[str, Any]:
-    """Start a background PUSHAN deobfuscation job and immediately return its job_id."""
+    """Start a background PUSHAN job (optionally waiting up to 60s via wait_sec) and return job_id or status."""
     try:
         script_kwargs = {
             "vm_start_addr": vm_start_addr,
@@ -168,6 +195,10 @@ def pushan_deobfuscate(
             "enable_verification": enable_verification,
             "stdin_hex": stdin_hex,
             "deobf_dump_path": deobf_dump_path,
+            "hooks": hooks,
+            "load_win32api_definitions": load_win32api_definitions,
+            "main_func_prototype": main_func_prototype,
+            "init_regs": init_regs,
             "extra_options": extra_options,
         }
         return _JOBS.start_deobfuscation(
@@ -177,6 +208,8 @@ def pushan_deobfuscate(
             vsp_reg=vsp_reg,
             backend=backend,
             timeout_sec=timeout_sec,
+            wait_sec=wait_sec,
+            run_in_source_dir=run_in_source_dir,
             script_override=script_override,
             existing_script_path=existing_script_path,
             script_kwargs=script_kwargs,
@@ -186,9 +219,16 @@ def pushan_deobfuscate(
 
 
 @mcp.tool()
-def pushan_job_status(job_id: str, tail_lines: int = 80) -> dict[str, Any]:
-    """Get status, elapsed time, log tail, and produced artifacts for a PUSHAN job."""
+def pushan_job_status(
+    job_id: str | None = None,
+    tail_lines: int = 80,
+    status_filter: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Get status, stage progress, log tail, and artifacts for job_id; or list all jobs if job_id is omitted."""
     try:
+        if job_id is None:
+            return _JOBS.list_jobs(status_filter=status_filter, limit=limit)
         return _JOBS.get_status(job_id, tail_lines=tail_lines)
     except Exception as exc:
         return _err(exc)
@@ -196,7 +236,7 @@ def pushan_job_status(job_id: str, tail_lines: int = 80) -> dict[str, Any]:
 
 @mcp.tool()
 def pushan_job_cancel(job_id: str) -> dict[str, Any]:
-    """Cancel a running PUSHAN job and stop its process or Docker container."""
+    """Cancel a running PUSHAN job and terminate its process tree or Docker container."""
     try:
         return _JOBS.cancel(job_id)
     except Exception as exc:
@@ -204,19 +244,58 @@ def pushan_job_cancel(job_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_read_decompiled(path: str, start_line: int = 1, end_line: int | None = None) -> dict[str, Any]:
-    """Read decompiled C output (last_decomp_result.c) or job directory output with line slicing."""
+def pushan_cleanup_jobs(
+    older_than_hours: float | None = None,
+    job_ids: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete finished PUSHAN job workdirs inside PUSHAN_JOBS_DIR while keeping running jobs untouched."""
     try:
-        return read_decompiled_result(path, start_line=start_line, end_line=end_line)
+        return _JOBS.cleanup_jobs(older_than_hours=older_than_hours, job_ids=job_ids, dry_run=dry_run)
     except Exception as exc:
         return _err(exc)
 
 
 @mcp.tool()
-def pushan_inspect_deobf_dump(path: str, include_blocks: bool = False, max_blocks: int = 20) -> dict[str, Any]:
-    """Inspect a gzipped JSON or JSON CFG dump emitted by PUSHAN deobf_writer."""
+def pushan_read_decompiled(
+    path: str,
+    start_line: int = 1,
+    end_line: int | None = None,
+    search_pattern: str | None = None,
+    context_lines: int = 2,
+) -> dict[str, Any]:
+    """Read or regex-search decompiled C output by file path, workdir path, or job_id."""
     try:
-        return inspect_deobf_dump(path, include_blocks=include_blocks, max_blocks=max_blocks)
+        resolved = _JOBS.resolve_job_workdir(path)
+        return read_decompiled_result(
+            resolved,
+            start_line=start_line,
+            end_line=end_line,
+            search_pattern=search_pattern,
+            context_lines=context_lines,
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def pushan_inspect_deobf_dump(
+    path: str,
+    include_blocks: bool = False,
+    max_blocks: int = 20,
+    block_key: str | None = None,
+    export_format: str | None = None,
+) -> dict[str, Any]:
+    """Inspect, inspect a single block, or export (mermaid/dot) a PUSHAN dump by path, workdir, or job_id."""
+    try:
+        resolved = _JOBS.resolve_job_workdir(path)
+        return inspect_deobf_dump(
+            resolved,
+            include_blocks=include_blocks,
+            max_blocks=max_blocks,
+            block_key=block_key,
+            export_format=export_format,
+        )
     except Exception as exc:
         return _err(exc)
 
@@ -231,8 +310,9 @@ def pushan_evaluate_cfg(
     cores: int = 1,
     debug: bool = False,
     backend: str | None = None,
+    async_mode: bool = False,
 ) -> dict[str, Any]:
-    """Run pushan-eval to measure Graph Edit Distance and CFG similarity against an original binary."""
+    """Run pushan-eval synchronously or asynchronously (async_mode=True) for GED and CFG similarity."""
     try:
         return _JOBS.evaluate_cfg(
             original_binary_path=original_binary_path,
@@ -243,6 +323,7 @@ def pushan_evaluate_cfg(
             cores=cores,
             debug=debug,
             backend=backend,
+            async_mode=async_mode,
         )
     except Exception as exc:
         return _err(exc)

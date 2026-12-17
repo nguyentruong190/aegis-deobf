@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import copy
 import importlib.util
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 VALID_BACKENDS = ("auto", "local", "docker", "wsl")
 _WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
+_ENV_CACHE_LOCK = threading.Lock()
+_ENV_CACHE: dict[tuple, tuple[float, dict]] = {}
 
 
 @dataclass
@@ -27,11 +34,35 @@ class PushanConfig:
     wsl_distro: str = "Ubuntu"
     repo_dir: str = ""
     jobs_dir: str = ""
+    max_concurrent_jobs: int = 2
+    docker_memory: str = ""
+    docker_cpus: str = ""
+    docker_network: str = "none"
 
     def resolved_jobs_dir(self) -> Path:
         base = Path(self.jobs_dir) if self.jobs_dir else Path(tempfile.gettempdir()) / "pushan_mcp_jobs"
         base.mkdir(parents=True, exist_ok=True)
         return base
+
+    def cache_key(self) -> tuple:
+        return (
+            self.backend,
+            self.pushan_python,
+            self.eval_python,
+            self.docker_image,
+            self.wsl_distro,
+            self.repo_dir,
+            self.jobs_dir,
+        )
+
+
+def _parse_positive_int(raw: str | None, default: int) -> int:
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw.strip()))
+    except ValueError:
+        return default
 
 
 def load_config() -> PushanConfig:
@@ -48,7 +79,17 @@ def load_config() -> PushanConfig:
         wsl_distro=os.environ.get("PUSHAN_WSL_DISTRO", "Ubuntu").strip(),
         repo_dir=os.environ.get("PUSHAN_REPO_DIR", "").strip(),
         jobs_dir=os.environ.get("PUSHAN_JOBS_DIR", "").strip(),
+        max_concurrent_jobs=_parse_positive_int(os.environ.get("PUSHAN_MAX_CONCURRENT_JOBS"), 2),
+        docker_memory=os.environ.get("PUSHAN_DOCKER_MEMORY", "").strip(),
+        docker_cpus=os.environ.get("PUSHAN_DOCKER_CPUS", "").strip(),
+        docker_network=os.environ.get("PUSHAN_DOCKER_NETWORK", "none").strip(),
     )
+
+
+def clear_environment_cache() -> None:
+    """Clear the cached backend readiness snapshot."""
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE.clear()
 
 
 def win_to_wsl_path(path: str) -> str:
@@ -85,48 +126,122 @@ def _has_local_module(module_name: str, python_exe: str = "") -> bool:
             return importlib.util.find_spec(module_name) is not None
         except (ImportError, ValueError):
             return False
-    ok, _ = _run_probe([python_exe, "-c", f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({module_name!r}) else 1)"])
+    if not Path(python_exe).is_file():
+        return False
+    ok, _ = _run_probe(
+        [
+            python_exe,
+            "-c",
+            f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({module_name!r}) else 1)",
+        ]
+    )
     return ok
 
 
-def detect_environment(config: PushanConfig | None = None) -> dict:
-    """Probe available local, WSL, and Docker PUSHAN execution backends."""
-    cfg = config or load_config()
+def _probe_local(cfg: PushanConfig) -> dict:
     local_py = cfg.pushan_python or sys.executable
     local_eval_py = cfg.eval_python or sys.executable
+    return {
+        "python": local_py,
+        "pushan_available": _has_local_module("angr.analyses.vm_deobfuscation", local_py),
+        "eval_available": _has_local_module("pushan_eval", local_eval_py),
+    }
 
-    local_pushan = _has_local_module("angr.analyses.vm_deobfuscation", local_py)
-    local_eval = _has_local_module("pushan_eval", local_eval_py)
 
+def _probe_docker(cfg: PushanConfig) -> dict:
     docker_cli = shutil.which("docker")
-    docker_daemon_ok = False
-    docker_image_ready = False
-    docker_detail = "docker CLI not found"
+    daemon_ok = False
+    image_ready = False
+    detail = "docker CLI not found"
     if docker_cli:
-        docker_daemon_ok, docker_detail = _run_probe([docker_cli, "info"])
-        if docker_daemon_ok:
-            docker_image_ready, img_out = _run_probe([docker_cli, "image", "inspect", cfg.docker_image])
-            docker_detail = "image available" if docker_image_ready else f"image {cfg.docker_image!r} missing: {img_out}"
+        daemon_ok, detail = _run_probe([docker_cli, "info"])
+        if daemon_ok:
+            image_ready, img_out = _run_probe([docker_cli, "image", "inspect", cfg.docker_image])
+            detail = "image available" if image_ready else f"image {cfg.docker_image!r} missing: {img_out}"
+    return {
+        "cli_found": bool(docker_cli),
+        "daemon_running": daemon_ok,
+        "image": cfg.docker_image,
+        "image_available": image_ready,
+        "detail": detail,
+    }
 
+
+def _probe_wsl(cfg: PushanConfig) -> dict:
     wsl_cli = shutil.which("wsl")
-    wsl_pushan_ok = False
-    wsl_eval_ok = False
-    wsl_detail = "wsl not available"
+    pushan_ok = False
+    eval_ok = False
+    detail = "wsl not available"
     if wsl_cli:
         wsl_py = cfg.pushan_python or "/opt/pushan/bin/python"
         wsl_eval = cfg.eval_python or "/opt/eval/bin/python"
-        wsl_pushan_ok, wsl_out = _run_probe([wsl_cli, "-d", cfg.wsl_distro, "--", "test", "-x", wsl_py])
-        wsl_eval_ok, _ = _run_probe([wsl_cli, "-d", cfg.wsl_distro, "--", "test", "-x", wsl_eval])
-        wsl_detail = f"ready ({wsl_py})" if wsl_pushan_ok else f"{wsl_py} not found in WSL {cfg.wsl_distro}" + (f" ({wsl_out})" if wsl_out else "")
+        q_py = shlex.quote(wsl_py)
+        q_eval = shlex.quote(wsl_eval)
+        script = (
+            f"p_exec=0; p_mod=0; e_exec=0; "
+            f"[ -x {q_py} ] && p_exec=1 && {q_py} -c \"import importlib.util,sys; "
+            f"sys.exit(0 if importlib.util.find_spec('angr.analyses.vm_deobfuscation') else 1)\" "
+            f"2>/dev/null && p_mod=1; "
+            f"[ -x {q_eval} ] && e_exec=1; "
+            f'printf "%s %s %s\\n" "$p_exec" "$p_mod" "$e_exec"'
+        )
+        ok, out = _run_probe([wsl_cli, "-d", cfg.wsl_distro, "--", "sh", "-c", script], timeout=6.0)
+        parts = out.splitlines()[-1].split() if ok and out else []
+        if len(parts) == 3:
+            p_exec, p_mod, e_exec = parts
+            pushan_ok = p_exec == "1" and p_mod == "1"
+            eval_ok = e_exec == "1"
+            if pushan_ok:
+                detail = f"ready ({wsl_py})"
+            elif p_exec == "1":
+                detail = f"{wsl_py} exists in WSL {cfg.wsl_distro}, but angr.analyses.vm_deobfuscation is missing"
+            else:
+                detail = f"{wsl_py} not found in WSL {cfg.wsl_distro}"
+        else:
+            detail = f"probe failed in WSL {cfg.wsl_distro}" + (f" ({out})" if out else "")
+    return {
+        "cli_found": bool(wsl_cli),
+        "distro": cfg.wsl_distro,
+        "pushan_available": pushan_ok,
+        "eval_available": eval_ok,
+        "detail": detail,
+    }
+
+
+def detect_environment(
+    config: PushanConfig | None = None,
+    *,
+    refresh: bool = False,
+    ttl_sec: float = 30.0,
+) -> dict:
+    """Probe available local, WSL, and Docker PUSHAN execution backends concurrently with TTL cache."""
+    cfg = config or load_config()
+    key = cfg.cache_key()
+
+    if not refresh and ttl_sec > 0:
+        with _ENV_CACHE_LOCK:
+            cached = _ENV_CACHE.get(key)
+            if cached and (time.monotonic() - cached[0]) < ttl_sec:
+                snap = copy.deepcopy(cached[1])
+                snap["cached"] = True
+                return snap
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        fut_local = pool.submit(_probe_local, cfg)
+        fut_docker = pool.submit(_probe_docker, cfg)
+        fut_wsl = pool.submit(_probe_wsl, cfg)
+        local_info = fut_local.result()
+        docker_info = fut_docker.result()
+        wsl_info = fut_wsl.result()
 
     effective_backend: str | None
     if cfg.backend != "auto":
         effective_backend = cfg.backend
-    elif local_pushan:
+    elif local_info["pushan_available"]:
         effective_backend = "local"
-    elif docker_daemon_ok and docker_image_ready:
+    elif docker_info["daemon_running"] and docker_info["image_available"]:
         effective_backend = "docker"
-    elif wsl_pushan_ok:
+    elif wsl_info["pushan_available"]:
         effective_backend = "wsl"
     else:
         effective_backend = None
@@ -138,35 +253,31 @@ def detect_environment(config: PushanConfig | None = None) -> dict:
             "Build the upstream Docker image (`docker build -t pushan-artifact:latest .` in sefcom/pushan) "
             "or install PUSHAN into a Python environment and set PUSHAN_PYTHON / PUSHAN_BACKEND."
         )
-    if docker_cli and not docker_daemon_ok:
+    if docker_info["cli_found"] and not docker_info["daemon_running"]:
         recommendations.append("Docker CLI is installed, but the Docker daemon is not running.")
 
-    return {
+    result = {
         "configured_backend": cfg.backend,
         "effective_backend": effective_backend,
+        "cached": False,
         "jobs_dir": str(cfg.resolved_jobs_dir()),
+        "max_concurrent_jobs": cfg.max_concurrent_jobs,
+        "docker_limits": {
+            "memory": cfg.docker_memory or None,
+            "cpus": cfg.docker_cpus or None,
+            "network": cfg.docker_network or None,
+        },
         "repo_dir": cfg.repo_dir or None,
         "repo_dir_exists": repo_exists,
         "backends": {
-            "local": {
-                "python": local_py,
-                "pushan_available": local_pushan,
-                "eval_available": local_eval,
-            },
-            "docker": {
-                "cli_found": bool(docker_cli),
-                "daemon_running": docker_daemon_ok,
-                "image": cfg.docker_image,
-                "image_available": docker_image_ready,
-                "detail": docker_detail,
-            },
-            "wsl": {
-                "cli_found": bool(wsl_cli),
-                "distro": cfg.wsl_distro,
-                "pushan_available": wsl_pushan_ok,
-                "eval_available": wsl_eval_ok,
-                "detail": wsl_detail,
-            },
+            "local": local_info,
+            "docker": docker_info,
+            "wsl": wsl_info,
         },
         "recommendations": recommendations,
     }
+
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+
+    return result
