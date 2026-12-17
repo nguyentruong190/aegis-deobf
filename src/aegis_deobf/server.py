@@ -1,4 +1,4 @@
-"""MCPServer exposing PUSHAN binary inspection, deobfuscation, and evaluation tools."""
+"""MCPServer exposing aegis-deobf binary inspection, deobfuscation, and CFG evaluation tools."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from .dump_reader import inspect_deobf_dump, read_decompiled_result
 from .runner import JobManager
 from .script_gen import generate_pushan_script, list_samples, read_sample
 
-mcp = MCPServer("pushan-mcp", version=__version__)
+mcp = MCPServer("aegis-deobf", version=__version__)
 _CONFIG = load_config()
 _JOBS = JobManager(_CONFIG)
 
@@ -24,7 +24,7 @@ def _err(exc: Exception) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_health(refresh: bool = False) -> dict[str, Any]:
+def aegis_health(refresh: bool = False) -> dict[str, Any]:
     """Check PUSHAN environment readiness (cached 30s unless refresh=True) and active job counts."""
     env = detect_environment(_CONFIG, refresh=refresh)
     jobs_summary = _JOBS.list_jobs(limit=1)
@@ -34,7 +34,7 @@ def pushan_health(refresh: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_inspect_binary(binary_path: str, entropy_threshold: float = 5.0) -> dict[str, Any]:
+def aegis_inspect_binary(binary_path: str, entropy_threshold: float = 5.0) -> dict[str, Any]:
     """Inspect a PE/ELF binary or memory dump: sections, entropy, exports, TLS callbacks, and preset hints."""
     try:
         return inspect_binary(binary_path, entropy_threshold=entropy_threshold)
@@ -43,7 +43,7 @@ def pushan_inspect_binary(binary_path: str, entropy_threshold: float = 5.0) -> d
 
 
 @mcp.tool()
-def pushan_list_samples(query: str | None = None) -> dict[str, Any]:
+def aegis_list_samples(query: str | None = None) -> dict[str, Any]:
     """List available PUSHAN samples from PUSHAN_REPO_DIR or the built-in upstream catalog."""
     try:
         return list_samples(repo_dir=_CONFIG.repo_dir or None, query=query)
@@ -52,7 +52,7 @@ def pushan_list_samples(query: str | None = None) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_read_sample(sample_name: str, file_kind: str = "script", max_lines: int = 200) -> dict[str, Any]:
+def aegis_read_sample(sample_name: str, file_kind: str = "script", max_lines: int = 200) -> dict[str, Any]:
     """Read a sample script, reference decompilation, or file listing from PUSHAN_REPO_DIR or catalog."""
     try:
         return read_sample(sample_name, repo_dir=_CONFIG.repo_dir or None, file_kind=file_kind, max_lines=max_lines)
@@ -61,7 +61,7 @@ def pushan_read_sample(sample_name: str, file_kind: str = "script", max_lines: i
 
 
 @mcp.tool()
-def pushan_generate_script(
+def aegis_generate_script(
     binary_path: str,
     start_addr: str,
     preset: str = "vmp",
@@ -139,7 +139,7 @@ def pushan_generate_script(
 
 
 @mcp.tool()
-def pushan_deobfuscate(
+def aegis_deobfuscate(
     binary_path: str | None = None,
     start_addr: str | None = None,
     preset: str = "vmp",
@@ -219,7 +219,7 @@ def pushan_deobfuscate(
 
 
 @mcp.tool()
-def pushan_job_status(
+def aegis_job_status(
     job_id: str | None = None,
     tail_lines: int = 80,
     status_filter: str | None = None,
@@ -235,7 +235,7 @@ def pushan_job_status(
 
 
 @mcp.tool()
-def pushan_job_cancel(job_id: str) -> dict[str, Any]:
+def aegis_job_cancel(job_id: str) -> dict[str, Any]:
     """Cancel a running PUSHAN job and terminate its process tree or Docker container."""
     try:
         return _JOBS.cancel(job_id)
@@ -244,12 +244,12 @@ def pushan_job_cancel(job_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_cleanup_jobs(
+def aegis_cleanup_jobs(
     older_than_hours: float | None = None,
     job_ids: list[str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Delete finished PUSHAN job workdirs inside PUSHAN_JOBS_DIR while keeping running jobs untouched."""
+    """Delete finished job workdirs inside AEGIS_JOBS_DIR (or PUSHAN_JOBS_DIR) while keeping running jobs untouched."""
     try:
         return _JOBS.cleanup_jobs(older_than_hours=older_than_hours, job_ids=job_ids, dry_run=dry_run)
     except Exception as exc:
@@ -257,7 +257,7 @@ def pushan_cleanup_jobs(
 
 
 @mcp.tool()
-def pushan_read_decompiled(
+def aegis_read_decompiled(
     path: str,
     start_line: int = 1,
     end_line: int | None = None,
@@ -279,7 +279,7 @@ def pushan_read_decompiled(
 
 
 @mcp.tool()
-def pushan_inspect_deobf_dump(
+def aegis_inspect_deobf_dump(
     path: str,
     include_blocks: bool = False,
     max_blocks: int = 20,
@@ -301,7 +301,7 @@ def pushan_inspect_deobf_dump(
 
 
 @mcp.tool()
-def pushan_evaluate_cfg(
+def aegis_evaluate_cfg(
     original_binary_path: str,
     deobfuscated_pickle_path: str,
     function_addr: str,
@@ -330,13 +330,13 @@ def pushan_evaluate_cfg(
 
 
 @mcp.tool()
-def pushan_arm64_recon(
+def aegis_arm64_recon(
     binary_path: str,
     min_entropy: float = 5.0,
     max_candidates: int = 30,
     base_addr: str | None = None,
 ) -> dict[str, Any]:
-    """Scan an Android ELF64 .so or iOS Mach-O ARM64 binary in parallel via Rust pushan-arm64."""
+    """Scan an Android ELF64 .so or iOS Mach-O ARM64 binary in parallel via Rust aegis-arm64."""
     try:
         return _JOBS.run_arm64_recon(
             binary_path=binary_path,
@@ -349,12 +349,19 @@ def pushan_arm64_recon(
 
 
 @mcp.tool()
-def pushan_arm64_deobfuscate(
+def aegis_arm64_deobfuscate(
     binary_path: str,
     start_addr: str,
     stop_addrs: list[str] | None = None,
     init_regs: dict[str, str] | None = None,
     vpc_reg: str | None = None,
+    vsp_reg: str | None = None,
+    vpc_mem_loc: str | None = None,
+    bytecode_regions: list[str] | None = None,
+    min_entropy: float = 6.8,
+    auto_vpc_finder: bool = True,
+    unroll_same_vpc_loop: bool = False,
+    structured_c: bool = True,
     max_steps: int = 4000,
     max_unroll: int = 64,
     max_blocks: int = 512,
@@ -370,7 +377,7 @@ def pushan_arm64_deobfuscate(
     save_artifacts: bool = True,
     timeout_sec: int = 120,
 ) -> dict[str, Any]:
-    """Run trace-free Rust ARM64 deobfuscation (overlays, BL inlining, NEON/crypto, MBA/SMT pruning, IDAPython export)."""
+    """Run trace-free Rust ARM64 deobfuscation (auto-VPC, VSP folding, jump tables, overlays, BL inlining, NEON/crypto, MBA/SMT, structured C, IDAPython export)."""
     try:
         return _JOBS.run_arm64_deobfuscate(
             binary_path=binary_path,
@@ -378,6 +385,13 @@ def pushan_arm64_deobfuscate(
             stop_addrs=stop_addrs,
             init_regs=init_regs,
             vpc_reg=vpc_reg,
+            vsp_reg=vsp_reg,
+            vpc_mem_loc=vpc_mem_loc,
+            bytecode_regions=bytecode_regions,
+            min_entropy=min_entropy,
+            auto_vpc_finder=auto_vpc_finder,
+            unroll_same_vpc_loop=unroll_same_vpc_loop,
+            structured_c=structured_c,
             max_steps=max_steps,
             max_unroll=max_unroll,
             max_blocks=max_blocks,
@@ -398,7 +412,7 @@ def pushan_arm64_deobfuscate(
 
 
 @mcp.tool()
-def pushan_arm64_simplify_mba(expr: str) -> dict[str, Any]:
+def aegis_arm64_simplify_mba(expr: str) -> dict[str, Any]:
     """Simplify a 64-bit Mixed Boolean-Arithmetic expression using the Rust egg e-graph engine."""
     try:
         return _JOBS.run_arm64_simplify_mba(expr)
@@ -407,7 +421,7 @@ def pushan_arm64_simplify_mba(expr: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def pushan_arm64_prove_predicate(expr: str, width: int = 64) -> dict[str, Any]:
+def aegis_arm64_prove_predicate(expr: str, width: int = 64) -> dict[str, Any]:
     """Prove whether a bitvector predicate is always true, always false, or satisfiable via KnownBits + truth-table + batsat CDCL."""
     try:
         return _JOBS.run_arm64_prove_predicate(expr, width=width)
@@ -415,6 +429,18 @@ def pushan_arm64_prove_predicate(expr: str, width: int = 64) -> dict[str, Any]:
         return _err(exc)
 
 
+@mcp.tool()
+def aegis_arm64_evaluate_cfg(recovered_gz: str, reference_gz: str) -> dict[str, Any]:
+    """Evaluate exact node/edge match, Weisfeiler-Lehman kernel similarity, approximate GED, and reduction ratio between two .json.gz CFG dumps."""
+    try:
+        return _JOBS.run_arm64_evaluate_cfg(
+            recovered_gz=recovered_gz,
+            reference_gz=reference_gz,
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
 def main() -> None:
-    """Run the pushan-mcp server over stdio."""
+    """Run the aegis-deobf MCP server over stdio."""
     mcp.run(transport="stdio")

@@ -1,4 +1,4 @@
-"""Environment detection and configuration for pushan-mcp."""
+"""Environment detection and configuration for aegis-deobf."""
 
 from __future__ import annotations
 
@@ -24,8 +24,8 @@ _ENV_CACHE: dict[tuple, tuple[float, dict]] = {}
 
 
 @dataclass
-class PushanConfig:
-    """Runtime settings loaded from environment variables."""
+class AegisConfig:
+    """Runtime settings loaded from AEGIS_* (with PUSHAN_* fallback) environment variables."""
 
     backend: str = "auto"
     pushan_python: str = ""
@@ -41,7 +41,7 @@ class PushanConfig:
     arm64_bin: str = ""
 
     def resolved_jobs_dir(self) -> Path:
-        base = Path(self.jobs_dir) if self.jobs_dir else Path(tempfile.gettempdir()) / "pushan_mcp_jobs"
+        base = Path(self.jobs_dir) if self.jobs_dir else Path(tempfile.gettempdir()) / "aegis_deobf_jobs"
         base.mkdir(parents=True, exist_ok=True)
         return base
 
@@ -67,44 +67,57 @@ def _parse_positive_int(raw: str | None, default: int) -> int:
         return default
 
 
-def load_config() -> PushanConfig:
-    """Build a PushanConfig from PUSHAN_* environment variables."""
-    backend = os.environ.get("PUSHAN_BACKEND", "auto").strip().lower()
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        if name in os.environ:
+            return os.environ[name].strip()
+    return default
+
+
+def load_config() -> AegisConfig:
+    """Build an AegisConfig from AEGIS_* (or legacy PUSHAN_*) environment variables."""
+    backend = _env_first("AEGIS_BACKEND", "PUSHAN_BACKEND", default="auto").lower()
     if backend not in VALID_BACKENDS:
         backend = "auto"
 
-    return PushanConfig(
+    return AegisConfig(
         backend=backend,
-        pushan_python=os.environ.get("PUSHAN_PYTHON", "").strip(),
-        eval_python=os.environ.get("PUSHAN_EVAL_PYTHON", "").strip(),
-        docker_image=os.environ.get("PUSHAN_DOCKER_IMAGE", "pushan-artifact:latest").strip(),
-        wsl_distro=os.environ.get("PUSHAN_WSL_DISTRO", "Ubuntu").strip(),
-        repo_dir=os.environ.get("PUSHAN_REPO_DIR", "").strip(),
-        jobs_dir=os.environ.get("PUSHAN_JOBS_DIR", "").strip(),
-        max_concurrent_jobs=_parse_positive_int(os.environ.get("PUSHAN_MAX_CONCURRENT_JOBS"), 2),
-        docker_memory=os.environ.get("PUSHAN_DOCKER_MEMORY", "").strip(),
-        docker_cpus=os.environ.get("PUSHAN_DOCKER_CPUS", "").strip(),
-        docker_network=os.environ.get("PUSHAN_DOCKER_NETWORK", "none").strip(),
-        arm64_bin=os.environ.get("PUSHAN_ARM64_BIN", "").strip(),
+        pushan_python=_env_first("AEGIS_PUSHAN_PYTHON", "PUSHAN_PYTHON"),
+        eval_python=_env_first("AEGIS_EVAL_PYTHON", "PUSHAN_EVAL_PYTHON"),
+        docker_image=_env_first("AEGIS_DOCKER_IMAGE", "PUSHAN_DOCKER_IMAGE", default="pushan-artifact:latest"),
+        wsl_distro=_env_first("AEGIS_WSL_DISTRO", "PUSHAN_WSL_DISTRO", default="Ubuntu"),
+        repo_dir=_env_first("AEGIS_REPO_DIR", "PUSHAN_REPO_DIR"),
+        jobs_dir=_env_first("AEGIS_JOBS_DIR", "PUSHAN_JOBS_DIR"),
+        max_concurrent_jobs=_parse_positive_int(
+            _env_first("AEGIS_MAX_CONCURRENT_JOBS", "PUSHAN_MAX_CONCURRENT_JOBS", default="2"), 2
+        ),
+        docker_memory=_env_first("AEGIS_DOCKER_MEMORY", "PUSHAN_DOCKER_MEMORY"),
+        docker_cpus=_env_first("AEGIS_DOCKER_CPUS", "PUSHAN_DOCKER_CPUS"),
+        docker_network=_env_first("AEGIS_DOCKER_NETWORK", "PUSHAN_DOCKER_NETWORK", default="none"),
+        arm64_bin=_env_first("AEGIS_ARM64_BIN", "PUSHAN_ARM64_BIN"),
     )
 
 
-def find_arm64_bin(config: PushanConfig | None = None) -> str | None:
-    """Locate the compiled pushan-arm64 Rust engine binary."""
+PushanConfig = AegisConfig
+
+
+def find_arm64_bin(config: AegisConfig | None = None) -> str | None:
+    """Locate the compiled aegis-arm64 Rust engine binary."""
     cfg = config or load_config()
     if cfg.arm64_bin:
         p = Path(cfg.arm64_bin)
         if p.is_file():
             return str(p.resolve())
 
-    exe_name = "pushan-arm64.exe" if os.name == "nt" else "pushan-arm64"
+    exe_names = ("aegis-arm64.exe", "pushan-arm64.exe") if os.name == "nt" else ("aegis-arm64", "pushan-arm64")
     repo_root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
-        candidate = repo_root / "rust" / "target" / profile / exe_name
-        if candidate.is_file():
-            return str(candidate.resolve())
+        for exe_name in exe_names:
+            candidate = repo_root / "rust" / "target" / profile / exe_name
+            if candidate.is_file():
+                return str(candidate.resolve())
 
-    return shutil.which("pushan-arm64")
+    return shutil.which("aegis-arm64") or shutil.which("pushan-arm64")
 
 
 def clear_environment_cache() -> None:
@@ -159,7 +172,7 @@ def _has_local_module(module_name: str, python_exe: str = "") -> bool:
     return ok
 
 
-def _probe_local(cfg: PushanConfig) -> dict:
+def _probe_local(cfg: AegisConfig) -> dict:
     local_py = cfg.pushan_python or sys.executable
     local_eval_py = cfg.eval_python or sys.executable
     return {
@@ -169,7 +182,7 @@ def _probe_local(cfg: PushanConfig) -> dict:
     }
 
 
-def _probe_docker(cfg: PushanConfig) -> dict:
+def _probe_docker(cfg: AegisConfig) -> dict:
     docker_cli = shutil.which("docker")
     daemon_ok = False
     image_ready = False
@@ -188,7 +201,7 @@ def _probe_docker(cfg: PushanConfig) -> dict:
     }
 
 
-def _probe_wsl(cfg: PushanConfig) -> dict:
+def _probe_wsl(cfg: AegisConfig) -> dict:
     wsl_cli = shutil.which("wsl")
     pushan_ok = False
     eval_ok = False
@@ -230,7 +243,7 @@ def _probe_wsl(cfg: PushanConfig) -> dict:
 
 
 def detect_environment(
-    config: PushanConfig | None = None,
+    config: AegisConfig | None = None,
     *,
     refresh: bool = False,
     ttl_sec: float = 30.0,

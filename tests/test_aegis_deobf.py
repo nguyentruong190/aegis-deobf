@@ -1,4 +1,4 @@
-"""Unit and integration tests for pushan-mcp v0.2.0."""
+"""Unit and integration tests for aegis-deobf v1.0.0."""
 
 from __future__ import annotations
 
@@ -15,23 +15,23 @@ from pathlib import Path
 
 import pytest
 
-from pushan_mcp import server
-from pushan_mcp.binary_info import inspect_binary, shannon_entropy
-from pushan_mcp.config import (
-    PushanConfig,
+from aegis_deobf import server
+from aegis_deobf.binary_info import inspect_binary, shannon_entropy
+from aegis_deobf.config import (
+    AegisConfig,
     clear_environment_cache,
     detect_environment,
     load_config,
     win_to_wsl_path,
 )
-from pushan_mcp.dump_reader import (
+from aegis_deobf.dump_reader import (
     inspect_deobf_dump,
     parse_eval_output,
     parse_pushan_progress,
     read_decompiled_result,
 )
-from pushan_mcp.runner import JobManager, _tail_text
-from pushan_mcp.script_gen import PRESETS, generate_pushan_script, list_samples, parse_addr, read_sample
+from aegis_deobf.runner import JobManager, _tail_text
+from aegis_deobf.script_gen import PRESETS, generate_pushan_script, list_samples, parse_addr, read_sample
 
 
 def _make_minimal_pe64(path: Path, *, with_exports_and_tls: bool = False) -> Path:
@@ -146,13 +146,20 @@ def test_config_wsl_env_limits_and_cache(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setenv("PUSHAN_DOCKER_MEMORY", "8g")
     monkeypatch.setenv("PUSHAN_DOCKER_CPUS", "4")
     monkeypatch.setenv("PUSHAN_DOCKER_NETWORK", "")
+    cfg_fallback = load_config()
+    assert cfg_fallback.backend == "local"
+    assert cfg_fallback.max_concurrent_jobs == 4
+    assert cfg_fallback.docker_memory == "8g"
+    assert cfg_fallback.docker_cpus == "4"
+    assert cfg_fallback.docker_network == ""
+    assert cfg_fallback.resolved_jobs_dir() == tmp_path / "jobs"
+
+    monkeypatch.setenv("AEGIS_JOBS_DIR", str(tmp_path / "aegis_jobs"))
+    monkeypatch.setenv("AEGIS_MAX_CONCURRENT_JOBS", "6")
     cfg = load_config()
     assert cfg.backend == "local"
-    assert cfg.max_concurrent_jobs == 4
-    assert cfg.docker_memory == "8g"
-    assert cfg.docker_cpus == "4"
-    assert cfg.docker_network == ""
-    assert cfg.resolved_jobs_dir() == tmp_path / "jobs"
+    assert cfg.max_concurrent_jobs == 6
+    assert cfg.resolved_jobs_dir() == tmp_path / "aegis_jobs"
 
     env1 = detect_environment(cfg)
     assert env1["cached"] is False
@@ -476,7 +483,7 @@ def test_job_manager_tail_wait_persistence_limits_cleanup_and_async_eval(
     big_log.write_bytes(("A" * 100 + "\n").encode("ascii") * 3000 + b"last_1\nlast_2\nlast_3\n")
     assert _tail_text(big_log, 2) == "last_2\nlast_3"
 
-    cfg = PushanConfig(
+    cfg = AegisConfig(
         backend="local",
         pushan_python=sys.executable,
         eval_python=sys.executable,
@@ -610,33 +617,34 @@ def _build_arm64_elf_so(path: Path) -> Path:
     return path
 
 
-def test_mcp_server_16_tools_and_arm64_rust_integration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_mcp_server_17_tools_and_arm64_rust_integration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import ast
 
     listed = server.mcp.list_tools()
     tools = asyncio.run(listed) if inspect.isawaitable(listed) else listed
     tool_names = {t.name for t in tools}
     expected = {
-        "pushan_health",
-        "pushan_inspect_binary",
-        "pushan_arm64_recon",
-        "pushan_arm64_deobfuscate",
-        "pushan_arm64_simplify_mba",
-        "pushan_arm64_prove_predicate",
-        "pushan_list_samples",
-        "pushan_read_sample",
-        "pushan_generate_script",
-        "pushan_deobfuscate",
-        "pushan_job_status",
-        "pushan_job_cancel",
-        "pushan_cleanup_jobs",
-        "pushan_read_decompiled",
-        "pushan_inspect_deobf_dump",
-        "pushan_evaluate_cfg",
+        "aegis_health",
+        "aegis_inspect_binary",
+        "aegis_arm64_recon",
+        "aegis_arm64_deobfuscate",
+        "aegis_arm64_simplify_mba",
+        "aegis_arm64_prove_predicate",
+        "aegis_arm64_evaluate_cfg",
+        "aegis_list_samples",
+        "aegis_read_sample",
+        "aegis_generate_script",
+        "aegis_deobfuscate",
+        "aegis_job_status",
+        "aegis_job_cancel",
+        "aegis_cleanup_jobs",
+        "aegis_read_decompiled",
+        "aegis_inspect_deobf_dump",
+        "aegis_evaluate_cfg",
     }
     assert expected == tool_names
 
-    test_cfg = PushanConfig(
+    test_cfg = AegisConfig(
         backend="local",
         pushan_python=sys.executable,
         eval_python=sys.executable,
@@ -645,35 +653,37 @@ def test_mcp_server_16_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
     monkeypatch.setattr(server, "_CONFIG", test_cfg)
     monkeypatch.setattr(server, "_JOBS", JobManager(test_cfg))
 
-    health = server.pushan_health(refresh=True)
+    health = server.aegis_health(refresh=True)
     assert health["configured_backend"] == "local"
     assert health["backends"]["arm64_rust_engine"]["available"] is True
 
     # Real Rust MBA e-graph simplification & batsat SMT proving via MCP
-    mba_res = server.pushan_arm64_simplify_mba("(x ^ y) + 2 * (x & y)")
+    mba_res = server.aegis_arm64_simplify_mba("(x ^ y) + 2 * (x & y)")
     assert mba_res["simplified"] == "x + y"
 
-    smt_true = server.pushan_arm64_prove_predicate("((x * (x + 1)) & 1) == 0")
+    smt_true = server.aegis_arm64_prove_predicate("((x * (x + 1)) & 1) == 0")
     assert smt_true["verdict"] == "always_true"
-    smt_mod = server.pushan_arm64_prove_predicate("7 * y * y - 1 != x * x")
+    smt_mod = server.aegis_arm64_prove_predicate("7 * y * y - 1 != x * x")
     assert smt_mod["verdict"] == "always_true"
-    smt_unk = server.pushan_arm64_prove_predicate("(x ^ y) == 0x1234")
+    smt_unk = server.aegis_arm64_prove_predicate("(x ^ y) == 0x1234")
     assert smt_unk["verdict"] == "unknown"
 
-    # Real Rust ELF64 AArch64 .so recon + deobfuscate + dump_reader interop
+    # Real Rust ELF64 AArch64 .so recon + deobfuscate + dump_reader + native CFG evaluator interop
     so_path = _build_arm64_elf_so(tmp_path / "libmock_arm64.so")
-    so_info = server.pushan_inspect_binary(str(so_path))
+    so_info = server.aegis_inspect_binary(str(so_path))
     assert so_info["arch"] == "aarch64"
     assert so_info["default_cc"] == "aarch64_aapcs"
     assert so_info["default_vsp_reg"] == "x29"
 
-    recon_res = server.pushan_arm64_recon(str(so_path))
+    recon_res = server.aegis_arm64_recon(str(so_path))
     assert recon_res["platform"] == "android_elf_arm64"
     assert recon_res["total_instructions_scanned"] >= 9
 
-    arm64_deobf = server.pushan_arm64_deobfuscate(
+    arm64_deobf = server.aegis_arm64_deobfuscate(
         str(so_path),
         start_addr="0x10000",
+        auto_vpc_finder=True,
+        structured_c=True,
         export_format="mermaid",
         emit_ida_script=True,
     )
@@ -687,8 +697,55 @@ def test_mcp_server_16_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
     assert "APPLY_PATCHES = False" in ida_src
     assert "ida_xref.add_cref" in ida_src
     arm64_jid = arm64_deobf["job_id"]
-    assert "(x0 + x1)" in server.pushan_read_decompiled(arm64_jid)["content"]
-    assert server.pushan_inspect_deobf_dump(arm64_jid)["producer"]["tool"] == "pushan-arm64"
+    assert "(x0 + x1)" in server.aegis_read_decompiled(arm64_jid)["content"]
+    assert server.aegis_inspect_deobf_dump(arm64_jid)["producer"]["tool"] == "aegis-arm64"
+
+    # Native Rust CFG evaluator (self-similarity = 1.0, GED = 0)
+    dump_gz = arm64_deobf["dump_gz_path"]
+    eval_res = server.aegis_arm64_evaluate_cfg(dump_gz, dump_gz)
+    assert eval_res["exact_node_match"] is True
+    assert eval_res["exact_edge_match"] is True
+    assert eval_res["cfg_similarity"] == 1.0
+    assert eval_res["ged_approx"] == 0
+
+    # Bounded switch jump-table recovery + structured C output via MCP
+    sw_insns = [
+        0x7100081F,  # cmp w0, #2
+        0x54000148,  # b.hi +0x28 (idx 11)
+        0xD2A00041,  # movz x1, #2, lsl #16 (0x20000)
+        0xF8607829,  # ldr x9, [x1, x0, lsl #3]
+        0xD61F0120,  # br x9
+        0xD2800220,  # movz x0, #0x11
+        0xD65F03C0,  # ret
+        0xD2800440,  # movz x0, #0x22
+        0xD65F03C0,  # ret
+        0xD2800660,  # movz x0, #0x33
+        0xD65F03C0,  # ret
+        0xD2801FE0,  # movz x0, #0xff
+        0xD65F03C0,  # ret
+    ]
+    sw_code = b"".join(struct.pack("<I", w) for w in sw_insns)
+    sw_ro = bytearray(32)
+    for idx, ins_i in enumerate((5, 7, 9)):
+        struct.pack_into("<Q", sw_ro, idx * 8, 0x10000 + ins_i * 4)
+    shstrtab = b"\x00.shstrtab\x00.text\x00.rodata\x00"
+    sw_buf = bytearray(0x3000)
+    sw_buf[0:4] = b"\x7fELF"
+    sw_buf[4], sw_buf[5], sw_buf[6] = 2, 1, 1
+    struct.pack_into("<HHIQQQIHHHHHH", sw_buf, 16, 3, 183, 1, 0x10000, 64, 0x2400, 0, 64, 56, 2, 64, 4, 1)
+    struct.pack_into("<IIQQQQQQ", sw_buf, 64, 1, 5, 0x1000, 0x10000, 0x10000, len(sw_code), len(sw_code), 0x1000)
+    struct.pack_into("<IIQQQQQQ", sw_buf, 120, 1, 4, 0x2000, 0x20000, 0x20000, len(sw_ro), len(sw_ro), 0x1000)
+    sw_buf[0x1000 : 0x1000 + len(sw_code)] = sw_code
+    sw_buf[0x2000 : 0x2000 + len(sw_ro)] = sw_ro
+    sw_buf[0x2200 : 0x2200 + len(shstrtab)] = shstrtab
+    struct.pack_into("<IIQQQQIIQQ", sw_buf, 0x2400 + 64, 1, 3, 0, 0, 0x2200, len(shstrtab), 0, 0, 1, 0)
+    struct.pack_into("<IIQQQQIIQQ", sw_buf, 0x2400 + 128, 11, 1, 6, 0x10000, 0x1000, len(sw_code), 0, 0, 4, 0)
+    struct.pack_into("<IIQQQQIIQQ", sw_buf, 0x2400 + 192, 17, 1, 2, 0x20000, 0x2000, len(sw_ro), 0, 0, 8, 0)
+    sw_path = tmp_path / "libswitch.so"
+    sw_path.write_bytes(bytes(sw_buf))
+    sw_deobf = server.aegis_arm64_deobfuscate(str(sw_path), start_addr="0x10000", structured_c=True)
+    assert sw_deobf["switch_tables_recovered"] >= 1
+    assert "switch (" in sw_deobf["pseudocode"]
 
     # Runtime overlay manifest test through MCP tool
     ov_bin = tmp_path / "ov_patch.bin"
@@ -701,17 +758,17 @@ def test_mcp_server_16_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
         json.dumps({"regions": [{"va": "0x10000", "file": "ov_patch.bin", "readonly": True, "executable": True}]}),
         encoding="utf-8",
     )
-    ov_deobf = server.pushan_arm64_deobfuscate(
+    ov_deobf = server.aegis_arm64_deobfuscate(
         str(so_path),
         start_addr="0x10000",
         snapshot_path=str(snap_json),
     )
     assert "0x42" in ov_deobf["pseudocode"]
 
-    sample_meta = server.pushan_read_sample("just_if_vmp")
+    sample_meta = server.aegis_read_sample("just_if_vmp")
     assert sample_meta["preset"] == "vmp"
 
-    status = server.pushan_deobfuscate(
+    status = server.aegis_deobfuscate(
         script_override=(
             "import gzip, json\n"
             "from pathlib import Path\n"
@@ -726,15 +783,15 @@ def test_mcp_server_16_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
     jid = status["job_id"]
 
     # List jobs via omitted job_id
-    all_jobs = server.pushan_job_status()
-    assert all_jobs["total_jobs"] >= 2
+    all_jobs = server.aegis_job_status()
+    assert all_jobs["total_jobs"] >= 3
 
     # Read decompiled & inspect dump directly by job_id
-    c_res = server.pushan_read_decompiled(jid, search_pattern="fn_target")
+    c_res = server.aegis_read_decompiled(jid, search_pattern="fn_target")
     assert c_res["total_matches"] == 1
 
-    dump_res = server.pushan_inspect_deobf_dump(jid, export_format="mermaid")
+    dump_res = server.aegis_inspect_deobf_dump(jid, export_format="mermaid")
     assert "flowchart TD" in dump_res["graph"]
 
-    cleanup_res = server.pushan_cleanup_jobs()
+    cleanup_res = server.aegis_cleanup_jobs()
     assert jid in cleanup_res["removed"]

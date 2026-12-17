@@ -5,6 +5,7 @@ pub mod export;
 pub mod mba;
 pub mod passes;
 pub mod smt;
+pub mod structurer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Reg {
@@ -273,6 +274,24 @@ impl ExprArena {
             }
         }
 
+        // Push linear/bitwise ops through Select(c, t, f) when the peer is Const so `base + (cond ? a : b)` collapses cleanly.
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Xor | BinOp::And | BinOp::Or) {
+            if r_const.is_some() {
+                if let Expr::Select(c, t, f) = self.get(lhs).clone() {
+                    let lt = self.binop(op, t, rhs);
+                    let lf = self.binop(op, f, rhs);
+                    return self.select(c, lt, lf);
+                }
+            }
+            if l_const.is_some() {
+                if let Expr::Select(c, t, f) = self.get(rhs).clone() {
+                    let lt = self.binop(op, lhs, t);
+                    let lf = self.binop(op, lhs, f);
+                    return self.select(c, lt, lf);
+                }
+            }
+        }
+
         // Canonicalize simple (x + c1) + c2 -> x + (c1 + c2).
         if matches!(op, BinOp::Add | BinOp::Xor | BinOp::And | BinOp::Or) {
             if let (Some(c2), Expr::BinOp(inner_op, inner_x, inner_c)) = (r_const, self.get(lhs).clone()) {
@@ -519,6 +538,11 @@ pub enum Terminator {
         target: ExprId,
         resolved_targets: Vec<u64>,
     },
+    Switch {
+        index: ExprId,
+        cases: Vec<(u64, u64)>,
+        default: Option<u64>,
+    },
     Ret,
     Unreachable,
 }
@@ -554,6 +578,21 @@ impl CfgGraph {
                 }
             }
             Terminator::IndirectBranch { resolved_targets, .. } => resolved_targets.clone(),
+            Terminator::Switch { cases, default, .. } => {
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(cases.len() + 1);
+                for &(_, tgt) in cases {
+                    if seen.insert(tgt) {
+                        out.push(tgt);
+                    }
+                }
+                if let Some(d) = default {
+                    if seen.insert(*d) {
+                        out.push(*d);
+                    }
+                }
+                out
+            }
             Terminator::Ret | Terminator::Unreachable => Vec::new(),
         }
     }

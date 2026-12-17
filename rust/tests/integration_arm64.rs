@@ -2,14 +2,15 @@ use std::fs::File;
 use std::io::Read;
 
 use flate2::read::GzDecoder;
-use pushan_arm64::arm64::decode::decode_bytes;
-use pushan_arm64::engine::cfg_recovery::{deobfuscate_function, DeobfConfig};
-use pushan_arm64::engine::recon::recon_binary;
-use pushan_arm64::ir::export::{to_idapython, write_deobf_dump_gz};
-use pushan_arm64::ir::mba::simplify_mba_str;
-use pushan_arm64::ir::smt::{prove_predicate_str, PredicateVerdict};
-use pushan_arm64::ir::Reg;
-use pushan_arm64::loader::{BinaryImage, Platform};
+use aegis_arm64::arm64::decode::decode_bytes;
+use aegis_arm64::engine::cfg_recovery::{deobfuscate_function, DeobfConfig};
+use aegis_arm64::engine::eval::evaluate_cfg_dumps;
+use aegis_arm64::engine::recon::recon_binary;
+use aegis_arm64::ir::export::{to_idapython, write_deobf_dump_gz};
+use aegis_arm64::ir::mba::simplify_mba_str;
+use aegis_arm64::ir::smt::{prove_predicate_str, PredicateVerdict};
+use aegis_arm64::ir::Reg;
+use aegis_arm64::loader::{BinaryImage, Platform};
 
 // Minimal AArch64 instruction encoders for deterministic machine-code test construction.
 fn enc_movz_x(rd: u32, imm16: u32, hw: u32) -> u32 {
@@ -376,7 +377,7 @@ fn test_custom_arm64_bytecode_vm_elf64_and_dump() {
     assert!(!out.report.pseudocode.contains("x21 ="));
 
     // Verify deobf_schema-compatible .json.gz output.
-    let tmp_gz = std::env::temp_dir().join("pushan_arm64_test_dump.json.gz");
+    let tmp_gz = std::env::temp_dir().join("aegis_arm64_test_dump.json.gz");
     write_deobf_dump_gz(&out.cfg, &out.arena, &img, "vm_handler_fn", &tmp_gz).unwrap();
     let mut dec = GzDecoder::new(File::open(&tmp_gz).unwrap());
     let mut txt = String::new();
@@ -522,7 +523,7 @@ fn test_runtime_memory_overlay_and_snapshot_vm() {
     .unwrap();
     assert!(!static_out.report.pseudocode.contains("0x3a"));
 
-    let tmp_dir = std::env::temp_dir().join("pushan_v04_snapshot_test");
+    let tmp_dir = std::env::temp_dir().join("aegis_v1_snapshot_test");
     let _ = std::fs::create_dir_all(&tmp_dir);
     let bin_overlay_path = tmp_dir.join("vm_bytecode.bin");
     std::fs::write(&bin_overlay_path, [1u8, 0x2A, 1u8, 0x10, 0u8]).unwrap();
@@ -783,4 +784,498 @@ fn test_smt_nonlinear_opaque_predicate_and_idapython_export() {
         &out.report.folded_predicates,
     );
     assert_eq!(ida_py, direct_script);
+}
+
+fn enc_paciasp() -> u32 {
+    0xD503_233F
+}
+fn enc_autiasp() -> u32 {
+    0xD503_23BF
+}
+fn enc_bti_c() -> u32 {
+    0xD503_245F
+}
+fn enc_stp_fp_lr_pre16() -> u32 {
+    0xA9BF_7BFD
+}
+fn enc_ldp_fp_lr_post16() -> u32 {
+    0xA8C1_7BFD
+}
+fn enc_str_x_imm(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    0xF900_0000 | (((off_bytes / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+fn enc_ldr_x_imm(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    0xF940_0000 | (((off_bytes / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+fn enc_ccmp_imm_x(rn: u32, imm5: u32, nzcv: u32, cond: u32) -> u32 {
+    0xFA40_0800 | ((imm5 & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (nzcv & 15)
+}
+fn enc_adc_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+fn enc_umulh(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9BC0_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+fn enc_bfm_x(rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
+    0xB340_0000 | ((immr & 63) << 16) | ((imms & 63) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+fn enc_rev_x(rd: u32, rn: u32) -> u32 {
+    0xDAC0_0C00 | ((rn & 31) << 5) | (rd & 31)
+}
+fn enc_clz_x(rd: u32, rn: u32) -> u32 {
+    0xDAC0_1000 | ((rn & 31) << 5) | (rd & 31)
+}
+fn enc_ldar_x(rt: u32, rn: u32) -> u32 {
+    0xC8DF_FC00 | ((rn & 31) << 5) | (rt & 31)
+}
+fn enc_stlr_x(rt: u32, rn: u32) -> u32 {
+    0xC89F_FC00 | ((rn & 31) << 5) | (rt & 31)
+}
+fn enc_tbl_1reg_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x4E00_0000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+
+fn build_elf64_relro_stripped(
+    code: &[u8],
+    relro: &[u8],
+    code_va: u64,
+    relro_va: u64,
+    rela_entries: &[(u64, u32, i64)],
+    export_name: &str,
+    export_size: u64,
+) -> Vec<u8> {
+    let shstrtab = b"\x00.shstrtab\x00.text\x00.data.rel.ro\x00.rela.dyn\x00.dynamic\x00.dynsym\x00.dynstr\x00";
+    let mut dynstr = Vec::from(&b"\x00"[..]);
+    let name_off = dynstr.len() as u32;
+    dynstr.extend_from_slice(export_name.as_bytes());
+    dynstr.push(0);
+
+    let ehdr_size = 64usize;
+    let phdr_size = 56usize;
+    let n_phdrs = 3usize;
+    let headers_end = ehdr_size + phdr_size * n_phdrs;
+
+    let code_off = 0x1000usize;
+    let relro_off = code_off + ((code.len() + 0xFFF) & !0xFFF).max(0x1000);
+    let rela_size = rela_entries.len() * 24;
+    let rela_off = (relro_off + relro.len() + 7) & !7;
+    let rela_va = relro_va + (rela_off - relro_off) as u64;
+    let dyn_off = rela_off + rela_size.max(24);
+    let dyn_va = relro_va + (dyn_off - relro_off) as u64;
+    let dyn_size = 8 * 16usize;
+    let dynsym_off = dyn_off + dyn_size;
+    let dynsym_va = relro_va + (dynsym_off - relro_off) as u64;
+    let dynstr_off = dynsym_off + 2 * 24;
+    let dynstr_va = relro_va + (dynstr_off - relro_off) as u64;
+    let seg1_filesz = dynstr_off + dynstr.len() - relro_off;
+    let shstr_off = dynstr_off + dynstr.len();
+    let shoff = (shstr_off + shstrtab.len() + 7) & !7;
+    let n_shdrs = 8usize;
+    let total = shoff + n_shdrs * 64;
+
+    let mut buf = vec![0u8; total.max(headers_end)];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&code_va.to_le_bytes());
+    buf[32..40].copy_from_slice(&(ehdr_size as u64).to_le_bytes());
+    buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&(n_phdrs as u16).to_le_bytes());
+    buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+    buf[60..62].copy_from_slice(&(n_shdrs as u16).to_le_bytes());
+    buf[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+    let write_ph = |buf: &mut [u8], idx: usize, ptype: u32, pflags: u32, off: u64, va: u64, sz: u64, align: u64| {
+        let p = ehdr_size + idx * phdr_size;
+        buf[p..p + 4].copy_from_slice(&ptype.to_le_bytes());
+        buf[p + 4..p + 8].copy_from_slice(&pflags.to_le_bytes());
+        buf[p + 8..p + 16].copy_from_slice(&off.to_le_bytes());
+        buf[p + 16..p + 24].copy_from_slice(&va.to_le_bytes());
+        buf[p + 24..p + 32].copy_from_slice(&va.to_le_bytes());
+        buf[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes());
+        buf[p + 40..p + 48].copy_from_slice(&sz.to_le_bytes());
+        buf[p + 48..p + 56].copy_from_slice(&align.to_le_bytes());
+    };
+    write_ph(&mut buf, 0, 1, 5, code_off as u64, code_va, code.len() as u64, 0x1000);
+    write_ph(&mut buf, 1, 1, 6, relro_off as u64, relro_va, seg1_filesz as u64, 0x1000);
+    write_ph(&mut buf, 2, 2, 6, dyn_off as u64, dyn_va, dyn_size as u64, 8);
+
+    buf[code_off..code_off + code.len()].copy_from_slice(code);
+    buf[relro_off..relro_off + relro.len()].copy_from_slice(relro);
+
+    for (i, &(r_off, r_ty, r_addend)) in rela_entries.iter().enumerate() {
+        let p = rela_off + i * 24;
+        buf[p..p + 8].copy_from_slice(&r_off.to_le_bytes());
+        buf[p + 8..p + 16].copy_from_slice(&(u64::from(r_ty)).to_le_bytes());
+        buf[p + 16..p + 24].copy_from_slice(&r_addend.to_le_bytes());
+    }
+
+    let dyn_tags: [(u64, u64); 8] = [
+        (5, dynstr_va),            // DT_STRTAB
+        (6, dynsym_va),            // DT_SYMTAB
+        (10, dynstr.len() as u64), // DT_STRSZ
+        (11, 24),                  // DT_SYMENT
+        (7, rela_va),              // DT_RELA
+        (8, rela_size as u64),     // DT_RELASZ
+        (9, 24),                   // DT_RELAENT
+        (0, 0),                    // DT_NULL
+    ];
+    for (i, (tag, val)) in dyn_tags.iter().enumerate() {
+        let p = dyn_off + i * 16;
+        buf[p..p + 8].copy_from_slice(&tag.to_le_bytes());
+        buf[p + 8..p + 16].copy_from_slice(&val.to_le_bytes());
+    }
+
+    let s1 = dynsym_off + 24;
+    buf[s1..s1 + 4].copy_from_slice(&name_off.to_le_bytes());
+    buf[s1 + 4] = (1 << 4) | 2;
+    buf[s1 + 6..s1 + 8].copy_from_slice(&2u16.to_le_bytes());
+    buf[s1 + 8..s1 + 16].copy_from_slice(&code_va.to_le_bytes());
+    buf[s1 + 16..s1 + 24].copy_from_slice(&export_size.to_le_bytes());
+
+    buf[dynstr_off..dynstr_off + dynstr.len()].copy_from_slice(&dynstr);
+    buf[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+    let write_sh = |buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64, link: u32, entsz: u64| {
+        let base = shoff + idx * 64;
+        buf[base..base + 4].copy_from_slice(&name.to_le_bytes());
+        buf[base + 4..base + 8].copy_from_slice(&ty.to_le_bytes());
+        buf[base + 8..base + 16].copy_from_slice(&flags.to_le_bytes());
+        buf[base + 16..base + 24].copy_from_slice(&addr.to_le_bytes());
+        buf[base + 24..base + 32].copy_from_slice(&off.to_le_bytes());
+        buf[base + 32..base + 40].copy_from_slice(&sz.to_le_bytes());
+        buf[base + 40..base + 44].copy_from_slice(&link.to_le_bytes());
+        buf[base + 56..base + 64].copy_from_slice(&entsz.to_le_bytes());
+    };
+    write_sh(&mut buf, 1, 1, 3, 0, 0, shstr_off as u64, shstrtab.len() as u64, 0, 0);
+    write_sh(&mut buf, 2, 11, 1, 6, code_va, code_off as u64, code.len() as u64, 0, 0);
+    write_sh(&mut buf, 3, 17, 1, 3, relro_va, relro_off as u64, relro.len() as u64, 0, 0);
+    write_sh(&mut buf, 4, 30, 4, 2, rela_va, rela_off as u64, rela_size as u64, 6, 24);
+    write_sh(&mut buf, 5, 40, 6, 3, dyn_va, dyn_off as u64, dyn_size as u64, 7, 16);
+    write_sh(&mut buf, 6, 49, 11, 2, dynsym_va, dynsym_off as u64, 48, 7, 24);
+    write_sh(&mut buf, 7, 57, 3, 2, dynstr_va, dynstr_off as u64, dynstr.len() as u64, 0, 0);
+    buf
+}
+
+#[test]
+fn test_elf_rela_relative_and_stripped_recon() {
+    let code_va = 0x10000u64;
+    let relro_va = 0x20000u64;
+    let code = words_to_bytes(&[
+        // Exported JNI_OnLoad (size 4 @ 0x10000)
+        enc_ret(),
+        // Stripped fn 1 @ 0x10004 (PACIASP + STP prologue + MBA + 2 CSELs)
+        enc_paciasp(),
+        enc_stp_fp_lr_pre16(),
+        enc_eor_x(8, 0, 1),
+        enc_and_x(9, 0, 1),
+        enc_add_x_lsl(0, 8, 9, 1),
+        enc_cmp_imm_x(0, 0),
+        enc_csel_w(1, 0, 1, 0),
+        enc_csel_w(0, 1, 2, 1),
+        enc_ldp_fp_lr_post16(),
+        enc_autiasp(),
+        enc_ret(),
+        // Stripped fn 2 @ 0x10030 (BTI c + PACIASP + STP prologue -> must NOT split!)
+        enc_bti_c(),
+        enc_paciasp(),
+        enc_stp_fp_lr_pre16(),
+        enc_movz_x(9, 1, 1),       // x9 = 0x10000
+        enc_add_imm_x(9, 9, 0x48), // target = 0x10048
+        enc_br(9),                 // @ 0x10044
+        enc_ldp_fp_lr_post16(),    // @ 0x10048
+        enc_autiasp(),
+        enc_ret(),
+    ]);
+
+    let mut relro = vec![0u8; 64];
+    relro[0x10..0x18].copy_from_slice(&0x1234_5678_9ABC_DEF0u64.to_le_bytes());
+
+    let elf = build_elf64_relro_stripped(
+        &code,
+        &relro,
+        code_va,
+        relro_va,
+        &[(relro_va, 1027, 0x20010)], // R_AARCH64_RELATIVE pointing to relro_va + 0x10
+        "JNI_OnLoad",
+        4,
+    );
+    let mut img = BinaryImage::from_bytes("libmetasec_relro.so".into(), elf, None).unwrap();
+    assert!(img.is_readonly(relro_va));
+    assert_eq!(img.read_u64(relro_va), Some(0x20010));
+
+    let recon = recon_binary(&img, 5.0, 20);
+    let found_addrs: Vec<&str> = recon.candidates.iter().map(|c| c.start_addr.as_str()).collect();
+    assert!(
+        found_addrs.contains(&"0x10004") && found_addrs.contains(&"0x10030"),
+        "expected both stripped functions 0x10004 and 0x10030 in recon candidates, got {found_addrs:?}"
+    );
+    let fn2 = recon.candidates.iter().find(|c| c.start_addr == "0x10030").unwrap();
+    assert_eq!(fn2.br_count, 1);
+
+    // Rebase to 0x400000 (delta = +0x3F0000) -> RELATIVE slot updates dynamically & stays read-only.
+    img.rebase(0x40_0000);
+    assert!(img.is_readonly(0x41_0000));
+    assert_eq!(img.read_u64(0x41_0000), Some(0x41_0010));
+}
+
+#[test]
+fn test_bounded_switch_jump_table_recovery_and_structured_c() {
+    let code_va = 0x10000u64;
+    let ro_va = 0x20000u64;
+    let code = words_to_bytes(&[
+        enc_cmp_imm_w(0, 2),           // 0: cmp w0, #2
+        enc_bcc(8, (11 - 1) * 4),      // 1: b.hi default (idx 11 = 0x1002c)
+        enc_movz_x(1, 2, 1),           // 2: x1 = 0x20000 jump table base
+        enc_ldr_x_reg_lsl3(9, 1, 0),   // 3: x9 = *(u64*)(x1 + x0*8)
+        enc_br(9),                     // 4: br x9
+        enc_movz_x(0, 0x11, 0),        // 5: case 0 @ 0x10014
+        enc_ret(),                     // 6
+        enc_movz_x(0, 0x22, 0),        // 7: case 1 @ 0x1001c
+        enc_ret(),                     // 8
+        enc_movz_x(0, 0x33, 0),        // 9: case 2 @ 0x10024
+        enc_ret(),                     // 10
+        enc_movz_x(0, 0xFF, 0),        // 11: default @ 0x1002c
+        enc_ret(),                     // 12
+    ]);
+    let mut rodata = vec![0u8; 32];
+    for (idx, off_ins) in [5usize, 7, 9].iter().enumerate() {
+        let va = code_va + (*off_ins as u64) * 4;
+        rodata[idx * 8..idx * 8 + 8].copy_from_slice(&va.to_le_bytes());
+    }
+    let elf = build_elf64_arm64(&code, &rodata, code_va, ro_va, "switch_fn");
+    let img = BinaryImage::from_bytes("switch_test.so".into(), elf, None).unwrap();
+
+    let out = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            structured_c: true,
+            ..Default::default()
+        },
+        Some("idapython"),
+    )
+    .unwrap();
+
+    assert!(out.report.switch_tables_recovered >= 1);
+    assert!(out.report.indirect_branches_resolved >= 1);
+    assert_eq!(out.report.indirect_branches_unresolved, 0);
+    assert!(
+        out.report.pseudocode.contains("switch ("),
+        "expected structured C switch statement, got:\n{}",
+        out.report.pseudocode
+    );
+    for val_hex in ["0x11", "0x22", "0x33", "0xff"] {
+        assert!(out.report.pseudocode.contains(val_hex));
+    }
+
+    let ida_py = out.report.graph.unwrap();
+    assert!(ida_py.contains("ida_xref.add_cref"));
+    assert!(ida_py.contains("(0x10010, [0x10014, 0x1001c, 0x10024])"));
+}
+
+#[test]
+fn test_pushan_auto_vpc_vsp_and_memory_vpc() {
+    let code_va = 0x10000u64;
+    let ro_va = 0x20000u64;
+
+    // Part A: Register VPC auto-detected (vpc_reg: None, auto_vpc_finder: true) + explicit VSP x19
+    // Handler 0: pushes (x0 + 0x10) onto VSP [x19], then handler 1 pops & adds x1, then handler 2 rets
+    let code_a = words_to_bytes(&[
+        enc_movz_x(20, 2, 1),          // 0: x20 = 0x20000 (VPC)
+        enc_add_imm_x(21, 20, 0x20),   // 1: x21 = 0x20020 (handler table)
+        enc_ldrb_post(9, 20, 1),       // 2: dispatch @ 0x10008
+        enc_ldr_x_reg_lsl3(10, 21, 9), // 3
+        enc_br(10),                    // 4
+        // handler 0 @ idx 5 (0x10014): x8 = x0 + 0x10; str x8, [x19, #8]; b dispatch
+        enc_add_imm_x(8, 0, 0x10),     // 5
+        enc_str_x_imm(8, 19, 8),       // 6
+        enc_b((2 - 7) * 4),            // 7
+        // handler 1 @ idx 8 (0x10020): ldr x8, [x19, #8]; add x0, x8, x1; b dispatch
+        enc_ldr_x_imm(8, 19, 8),       // 8
+        enc_add_x_lsl(0, 8, 1, 0),     // 9
+        enc_b((2 - 10) * 4),           // 10
+        // handler 2 @ idx 11 (0x1002c): ret
+        enc_ret(),                     // 11
+    ]);
+    let mut ro_a = vec![0u8; 64];
+    ro_a[0..3].copy_from_slice(&[0, 1, 2]);
+    for (idx, ins_i) in [5usize, 8, 11].iter().enumerate() {
+        let va = code_va + (*ins_i as u64) * 4;
+        ro_a[0x20 + idx * 8..0x20 + idx * 8 + 8].copy_from_slice(&va.to_le_bytes());
+    }
+    let elf_a = build_elf64_arm64(&code_a, &ro_a, code_va, ro_va, "auto_vpc_vsp");
+    let img_a = BinaryImage::from_bytes("auto_vpc.so".into(), elf_a, None).unwrap();
+
+    let out_a = deobfuscate_function(
+        &img_a,
+        &DeobfConfig {
+            start_addr: code_va,
+            vpc_reg: None,
+            vsp_reg: Some(Reg::X(19)),
+            auto_vpc_finder: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_a.report.detected_vpc.as_deref(), Some("auto:x20"));
+    assert_eq!(out_a.report.indirect_branches_unresolved, 0);
+    assert!(
+        out_a.report.pseudocode.contains("0x10"),
+        "expected VSP constant + 0x10 folded into return expression, got:\n{}",
+        out_a.report.pseudocode
+    );
+    assert!(!out_a.report.pseudocode.contains("x19 ="));
+
+    // Part B: Memory-resident VPC stored at [x19, #8]
+    // 0: x8 = 0x20000; str x8, [x19, #8]; x21 = 0x20020
+    // 3: ldr x8, [x19, #8]; ldrb w9, [x8], #1; str x8, [x19, #8]; ldr x10, [x21, x9, lsl #3]; br x10
+    // handlers: 0 -> add x0, x0, #7; b dispatch | 1 -> eor x0, x0, x1; b dispatch | 2 -> ret
+    let code_b = words_to_bytes(&[
+        enc_movz_x(8, 2, 1),           // 0: x8 = 0x20000
+        enc_str_x_imm(8, 19, 8),       // 1: mem_vpc = 0x20000
+        enc_add_imm_x(21, 8, 0x20),    // 2: x21 = 0x20020
+        enc_ldr_x_imm(8, 19, 8),       // 3: dispatch
+        enc_ldrb_post(9, 8, 1),        // 4
+        enc_str_x_imm(8, 19, 8),       // 5
+        enc_ldr_x_reg_lsl3(10, 21, 9), // 6
+        enc_br(10),                    // 7
+        enc_add_imm_x(0, 0, 7),        // 8: handler 0
+        enc_b((3 - 9) * 4),            // 9
+        enc_eor_x(0, 0, 1),            // 10: handler 1
+        enc_b((3 - 11) * 4),           // 11
+        enc_ret(),                     // 12: handler 2
+    ]);
+    let mut ro_b = vec![0u8; 64];
+    ro_b[0..3].copy_from_slice(&[0, 1, 2]);
+    for (idx, ins_i) in [8usize, 10, 12].iter().enumerate() {
+        let va = code_va + (*ins_i as u64) * 4;
+        ro_b[0x20 + idx * 8..0x20 + idx * 8 + 8].copy_from_slice(&va.to_le_bytes());
+    }
+    let elf_b = build_elf64_arm64(&code_b, &ro_b, code_va, ro_va, "mem_vpc_fn");
+    let img_b = BinaryImage::from_bytes("mem_vpc.so".into(), elf_b, None).unwrap();
+
+    let out_b = deobfuscate_function(
+        &img_b,
+        &DeobfConfig {
+            start_addr: code_va,
+            vpc_mem_loc: Some((Reg::X(19), 8)),
+            auto_vpc_finder: false,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(out_b.report.indirect_branches_resolved >= 3);
+    assert_eq!(out_b.report.indirect_branches_unresolved, 0);
+    assert!(
+        out_b.report.pseudocode.contains("^ x1") || out_b.report.pseudocode.contains("x1 ^"),
+        "expected memory-VPC VM result containing ^ x1, got:\n{}",
+        out_b.report.pseudocode
+    );
+}
+
+#[test]
+fn test_arm64_ccmp_umulh_bfm_rev_pac_bti_tbl() {
+    let code_va = 0x10000u64;
+    let ro_va = 0x20000u64;
+    let mut rodata = vec![0u8; 32];
+    for i in 0..16 {
+        rodata[i] = 0xA0u8 + (i as u8);
+    }
+    let indices: [u8; 16] = [0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A, 0x09, 0x08, 0, 1, 2, 3, 4, 5, 6, 7];
+    rodata[16..32].copy_from_slice(&indices);
+
+    let code = words_to_bytes(&[
+        enc_bti_c(),
+        enc_paciasp(),
+        enc_ldr_q(1, 2, 0),             // v1.16b = table @ [x2]
+        enc_ldr_q(0, 2, 1),             // v0.16b = indices @ [x2 + 16]
+        enc_tbl_1reg_16b(2, 1, 0),      // v2.d[0] = 0xA8A9_AAAB_ACAD_AEAF
+        enc_umov_d0(9, 2),              // x9 = 0xA8A9_AAAB_ACAD_AEAF
+        enc_rev_x(9, 9),                // x9 = 0xAFAE_ADAC_ABAA_A9A8
+        enc_movz_x(10, 0x00FF, 0),      // x10 = 0xFF
+        enc_bfm_x(9, 10, 0, 7),         // x9 = 0xAFAE_ADAC_ABAA_A9FF
+        enc_movz_x(12, 0x1000, 3),      // x12 = 0x1000_0000_0000_0000
+        enc_movz_x(13, 16, 0),          // x13 = 16
+        enc_umulh(14, 12, 13),          // x14 = 1
+        enc_clz_x(11, 12),              // x11 = 3
+        enc_cmp_imm_x(14, 1),           // Z=1, C=1
+        enc_ccmp_imm_x(11, 1, 0, 0),    // EQ holds -> cmp 3, 1 -> C=1
+        enc_adc_x(14, 14, 11),          // x14 = 1 + 3 + 1 = 5
+        enc_add_x_lsl(15, 9, 14, 0),    // x15 = 0xAFAE_ADAC_ABAA_AA04
+        enc_add_imm_x(3, 31, 0),        // x3 = sp
+        enc_stlr_x(15, 3),              // [x3] = x15
+        enc_ldar_x(0, 3),               // x0 = [x3]
+        enc_autiasp(),
+        enc_ret(),
+    ]);
+    let elf = build_elf64_arm64(&code, &rodata, code_va, ro_va, "arm64_insns_fn");
+    let img = BinaryImage::from_bytes("insns.so".into(), elf, None).unwrap();
+
+    let out = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            init_regs: vec![(Reg::X(2), ro_va)],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    assert!(
+        out.report.pseudocode.contains("0xafaeadacabaaaa04"),
+        "expected exact concrete result 0xafaeadacabaaaa04, got:\n{}",
+        out.report.pseudocode
+    );
+}
+
+#[test]
+fn test_native_rust_cfg_evaluator_ged() {
+    let code_va = 0x10000u64;
+    let code1 = words_to_bytes(&[enc_add_imm_x(0, 0, 42), enc_ret()]);
+    let elf1 = build_elf64_arm64(&code1, &[], code_va, 0x20000, "fn1");
+    let img1 = BinaryImage::from_bytes("fn1.so".into(), elf1, None).unwrap();
+    let out1 = deobfuscate_function(&img1, &DeobfConfig { start_addr: code_va, ..Default::default() }, None).unwrap();
+
+    let code2 = words_to_bytes(&[
+        enc_cmp_imm_x(0, 0),
+        enc_bcc(0, 12),
+        enc_movz_x(0, 1, 0),
+        enc_ret(),
+        enc_movz_x(0, 2, 0),
+        enc_ret(),
+    ]);
+    let elf2 = build_elf64_arm64(&code2, &[], code_va, 0x20000, "fn2");
+    let img2 = BinaryImage::from_bytes("fn2.so".into(), elf2, None).unwrap();
+    let out2 = deobfuscate_function(&img2, &DeobfConfig { start_addr: code_va, ..Default::default() }, None).unwrap();
+
+    let dir = std::env::temp_dir().join("aegis_cfg_eval_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let gz1 = dir.join("cfg1.json.gz");
+    let gz2 = dir.join("cfg2.json.gz");
+    write_deobf_dump_gz(&out1.cfg, &out1.arena, &img1, "fn1", &gz1).unwrap();
+    write_deobf_dump_gz(&out2.cfg, &out2.arena, &img2, "fn2", &gz2).unwrap();
+
+    let same = evaluate_cfg_dumps(&gz1, &gz1).unwrap();
+    assert!(same.exact_node_match);
+    assert!(same.exact_edge_match);
+    assert!((same.cfg_similarity - 1.0).abs() < 1e-9);
+    assert!((same.wl_similarity - 1.0).abs() < 1e-9);
+    assert_eq!(same.ged_approx, 0);
+
+    let diff = evaluate_cfg_dumps(&gz1, &gz2).unwrap();
+    assert!(!diff.exact_node_match);
+    assert!(diff.cfg_similarity < 1.0);
+    assert!(diff.ged_approx > 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

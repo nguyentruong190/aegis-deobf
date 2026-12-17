@@ -7,6 +7,20 @@ pub enum FlagUpdate {
     Sub { lhs: ExprId, rhs: ExprId, bits: u8 },
     Add { lhs: ExprId, rhs: ExprId, bits: u8 },
     Tst { lhs: ExprId, rhs: ExprId, bits: u8 },
+    ConstNzcv(u8),
+    CondCmp {
+        cond_code: u8,
+        fallback_nzcv: u8,
+        lhs: ExprId,
+        rhs: ExprId,
+        bits: u8,
+        is_add: bool,
+    },
+    CondCmpResolved {
+        prior_cond: ExprId,
+        inner: Box<FlagUpdate>,
+        fallback_nzcv: u8,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +424,70 @@ fn eval_simd_imm_pattern(op: &Operand, elem_sz: SIMDSizeCode, invert: bool) -> u
     replicate_elem_u64(elem, simd_size_bytes(elem_sz))
 }
 
+fn eval_nzcv_cond(cond_code: u8, nzcv: u8) -> u64 {
+    let n = ((nzcv >> 3) & 1) != 0;
+    let z = ((nzcv >> 2) & 1) != 0;
+    let c = ((nzcv >> 1) & 1) != 0;
+    let v = (nzcv & 1) != 0;
+    let base = match cond_code >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => !z && (n == v),
+        _ => true,
+    };
+    let final_b = if (cond_code & 1) != 0 && (cond_code >> 1) != 7 {
+        !base
+    } else {
+        base
+    };
+    u64::from(final_b)
+}
+
+pub fn eval_carry_expr(arena: &mut ExprArena, flag_update: &FlagUpdate) -> ExprId {
+    match flag_update {
+        FlagUpdate::Sub { lhs, rhs, bits } => {
+            let (l, r) = if *bits == 32 {
+                (arena.unop(UnOp::ZExt32, *lhs), arena.unop(UnOp::ZExt32, *rhs))
+            } else {
+                (*lhs, *rhs)
+            };
+            // Sub carry (C = !borrow) holds iff lhs >=u rhs.
+            let lt = arena.binop(BinOp::Ult, l, r);
+            let one = arena.const_u64(1);
+            arena.binop(BinOp::Xor, lt, one)
+        }
+        FlagUpdate::Add { lhs, rhs, bits } => {
+            let (l, r) = if *bits == 32 {
+                (arena.unop(UnOp::ZExt32, *lhs), arena.unop(UnOp::ZExt32, *rhs))
+            } else {
+                (*lhs, *rhs)
+            };
+            let sum_raw = arena.binop(BinOp::Add, l, r);
+            let sum = if *bits == 32 {
+                arena.unop(UnOp::ZExt32, sum_raw)
+            } else {
+                sum_raw
+            };
+            arena.binop(BinOp::Ult, sum, l)
+        }
+        FlagUpdate::ConstNzcv(nzcv) => arena.const_u64(u64::from((*nzcv >> 1) & 1)),
+        FlagUpdate::CondCmpResolved {
+            prior_cond,
+            inner,
+            fallback_nzcv,
+        } => {
+            let tc = eval_carry_expr(arena, inner);
+            let fc = arena.const_u64(u64::from((*fallback_nzcv >> 1) & 1));
+            arena.select(*prior_cond, tc, fc)
+        }
+        FlagUpdate::Tst { .. } | FlagUpdate::CondCmp { .. } => arena.const_u64(0),
+    }
+}
+
 pub fn eval_cond_expr(arena: &mut ExprArena, cond_code: u8, flag_update: &FlagUpdate) -> ExprId {
     let base = cond_code & 0xE;
     let invert = (cond_code & 1) != 0;
@@ -417,6 +495,17 @@ pub fn eval_cond_expr(arena: &mut ExprArena, cond_code: u8, flag_update: &FlagUp
         FlagUpdate::Sub { lhs, rhs, bits } => (*lhs, *rhs, *bits, false, false),
         FlagUpdate::Add { lhs, rhs, bits } => (*lhs, *rhs, *bits, false, true),
         FlagUpdate::Tst { lhs, rhs, bits } => (*lhs, *rhs, *bits, true, false),
+        FlagUpdate::ConstNzcv(nzcv) => return arena.const_u64(eval_nzcv_cond(cond_code, *nzcv)),
+        FlagUpdate::CondCmpResolved {
+            prior_cond,
+            inner,
+            fallback_nzcv,
+        } => {
+            let t_cond = eval_cond_expr(arena, cond_code, inner);
+            let f_cond = arena.const_u64(eval_nzcv_cond(cond_code, *fallback_nzcv));
+            return arena.select(*prior_cond, t_cond, f_cond);
+        }
+        FlagUpdate::CondCmp { .. } => return arena.unknown(format!("cc_{cond_code}")),
     };
 
     if is_tst {
@@ -503,7 +592,57 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
     let ops = &inst.operands;
 
     match inst.opcode {
-        Opcode::HINT | Opcode::ISB | Opcode::DSB(_) | Opcode::DMB(_) | Opcode::PRFM | Opcode::PRFUM => {}
+        Opcode::HINT
+        | Opcode::ISB
+        | Opcode::DSB(_)
+        | Opcode::DMB(_)
+        | Opcode::PRFM
+        | Opcode::PRFUM
+        | Opcode::PACIA
+        | Opcode::PACIB
+        | Opcode::PACDA
+        | Opcode::PACDB
+        | Opcode::AUTIA
+        | Opcode::AUTIB
+        | Opcode::AUTDA
+        | Opcode::AUTDB
+        | Opcode::PACIZA
+        | Opcode::PACIZB
+        | Opcode::PACDZA
+        | Opcode::PACDZB
+        | Opcode::AUTIZA
+        | Opcode::AUTIZB
+        | Opcode::AUTDZA
+        | Opcode::AUTDZB
+        | Opcode::XPACI
+        | Opcode::XPACD
+        | Opcode::XPACLRI
+        | Opcode::PACGA
+        | Opcode::PACIASP
+        | Opcode::PACIAZ
+        | Opcode::PACIA1716
+        | Opcode::PACIA171615
+        | Opcode::PACIASPPC
+        | Opcode::PACNBIASPPC
+        | Opcode::PACIBSP
+        | Opcode::PACIBZ
+        | Opcode::PACIB1716
+        | Opcode::PACIB171615
+        | Opcode::PACIBSPPC
+        | Opcode::PACNBIBSPPC
+        | Opcode::AUTIASP
+        | Opcode::AUTIAZ
+        | Opcode::AUTIA1716
+        | Opcode::AUTIA171615
+        | Opcode::AUTIASPPC
+        | Opcode::AUTIASPPCR
+        | Opcode::AUTIBSP
+        | Opcode::AUTIBZ
+        | Opcode::AUTIB1716
+        | Opcode::AUTIB171615
+        | Opcode::AUTIBSPPC
+        | Opcode::AUTIBSPPCR
+        | Opcode::PACM => {}
 
         Opcode::MOVZ => {
             let imm = eval_operand(arena, &ops[1], pc, false);
@@ -952,6 +1091,179 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
             let res = arena.binop(BinOp::Ror, rn, rm);
             write_dest(arena, &ops[0], res, &mut stmts);
         }
+        Opcode::ADC | Opcode::ADCS => {
+            let a = eval_operand(arena, &ops[1], pc, false);
+            let b = eval_operand(arena, &ops[2], pc, false);
+            let c_in = arena.unknown("flag_c");
+            let ab = arena.binop(BinOp::Add, a, b);
+            let res = arena.binop(BinOp::Add, ab, c_in);
+            write_dest(arena, &ops[0], res, &mut stmts);
+            if inst.opcode == Opcode::ADCS {
+                let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
+                flag_update = Some(FlagUpdate::Add { lhs: a, rhs: b, bits });
+            }
+        }
+        Opcode::SBC | Opcode::SBCS => {
+            let a = eval_operand(arena, &ops[1], pc, false);
+            let b = eval_operand(arena, &ops[2], pc, false);
+            let c_in = arena.unknown("flag_c");
+            let nb = arena.unop(UnOp::Not, b);
+            let anb = arena.binop(BinOp::Add, a, nb);
+            let res = arena.binop(BinOp::Add, anb, c_in);
+            write_dest(arena, &ops[0], res, &mut stmts);
+            if inst.opcode == Opcode::SBCS {
+                let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
+                flag_update = Some(FlagUpdate::Sub { lhs: a, rhs: b, bits });
+            }
+        }
+        Opcode::CCMP | Opcode::CCMN => {
+            if let (Operand::Immediate(nzcv), Operand::ConditionCode(cond_code)) = (ops[2], ops[3]) {
+                let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
+                let lhs = eval_operand(arena, &ops[0], pc, false);
+                let rhs = eval_operand(arena, &ops[1], pc, false);
+                flag_update = Some(FlagUpdate::CondCmp {
+                    cond_code,
+                    fallback_nzcv: nzcv as u8,
+                    lhs,
+                    rhs,
+                    bits,
+                    is_add: inst.opcode == Opcode::CCMN,
+                });
+            }
+        }
+        Opcode::UMULH | Opcode::SMULH => {
+            let rn = eval_operand(arena, &ops[1], pc, false);
+            let rm = eval_operand(arena, &ops[2], pc, false);
+            let name = if inst.opcode == Opcode::UMULH { "umulh" } else { "smulh" };
+            let res = arena.intrinsic(name, vec![rn, rm]);
+            write_dest(arena, &ops[0], res, &mut stmts);
+        }
+        Opcode::UMADDL | Opcode::UMSUBL | Opcode::SMADDL | Opcode::SMSUBL => {
+            let rn_raw = eval_operand(arena, &ops[1], pc, false);
+            let rm_raw = eval_operand(arena, &ops[2], pc, false);
+            let ra = eval_operand(arena, &ops[3], pc, false);
+            let is_signed = matches!(inst.opcode, Opcode::SMADDL | Opcode::SMSUBL);
+            let (rn, rm) = if is_signed {
+                (arena.unop(UnOp::SExt32, rn_raw), arena.unop(UnOp::SExt32, rm_raw))
+            } else {
+                (rn_raw, rm_raw)
+            };
+            let prod = arena.binop(BinOp::Mul, rn, rm);
+            let res = if matches!(inst.opcode, Opcode::UMSUBL | Opcode::SMSUBL) {
+                arena.binop(BinOp::Sub, ra, prod)
+            } else {
+                arena.binop(BinOp::Add, ra, prod)
+            };
+            write_dest(arena, &ops[0], res, &mut stmts);
+        }
+        Opcode::CLZ | Opcode::CLS | Opcode::RBIT | Opcode::REV | Opcode::REV32 | Opcode::REV16 => {
+            if !is_simd_op(&ops[0]) {
+                let sz = dest_size(&ops[0]);
+                let src = eval_operand(arena, &ops[1], pc, false);
+                let op_name = match (inst.opcode, sz) {
+                    (Opcode::CLZ, SizeCode::W) => "clz32",
+                    (Opcode::CLZ, SizeCode::X) => "clz64",
+                    (Opcode::CLS, SizeCode::W) => "cls32",
+                    (Opcode::CLS, SizeCode::X) => "cls64",
+                    (Opcode::RBIT, SizeCode::W) => "rbit32",
+                    (Opcode::RBIT, SizeCode::X) => "rbit64",
+                    (Opcode::REV, SizeCode::W) => "rev32_w",
+                    (Opcode::REV, SizeCode::X) => "rev64",
+                    (Opcode::REV32, _) => "rev32_x",
+                    (Opcode::REV16, SizeCode::W) => "rev16_w",
+                    (Opcode::REV16, SizeCode::X) => "rev16_x",
+                    _ => unreachable!(),
+                };
+                let res = arena.intrinsic(op_name, vec![src]);
+                write_dest(arena, &ops[0], res, &mut stmts);
+            } else {
+                stmts.push(Stmt::Comment(format!("simd bitop @ {pc:#x}: {inst}")));
+            }
+        }
+        Opcode::EXT => {
+            if let (Some((rd, vsz, _)), Operand::Imm16(idx)) = (simd_reg_info(&ops[0]), ops[3]) {
+                let (n_lo, n_hi, _) = read_simd_pair(arena, &ops[1]);
+                let (m_lo, m_hi, _) = read_simd_pair(arena, &ops[2]);
+                let idx_c = arena.const_u64(u64::from(idx));
+                let vb_c = arena.const_u64(u64::from(simd_size_bytes(vsz)));
+                let r_lo = arena.intrinsic("ext_lo", vec![n_lo, n_hi, m_lo, m_hi, idx_c, vb_c]);
+                let r_hi = if vsz == SIMDSizeCode::Q {
+                    arena.intrinsic("ext_hi", vec![n_lo, n_hi, m_lo, m_hi, idx_c, vb_c])
+                } else {
+                    arena.const_u64(0)
+                };
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::TBL | Opcode::TBX => {
+            if let (Some((rd, vsz, _)), Operand::SIMDRegisterGroup(_, tbl_r0, _, count)) =
+                (simd_reg_info(&ops[0]), ops[1])
+            {
+                let (m_lo, m_hi, _) = read_simd_pair(arena, &ops[2]);
+                let is_tbx = inst.opcode == Opcode::TBX;
+                let mut args = vec![
+                    arena.const_u64(u64::from(count)),
+                    arena.const_u64(u64::from(simd_size_bytes(vsz))),
+                ];
+                if is_tbx {
+                    let (d_lo, d_hi, _) = read_simd_pair(arena, &ops[0]);
+                    args.push(d_lo);
+                    args.push(d_hi);
+                }
+                args.push(m_lo);
+                args.push(m_hi);
+                for k in 0..count {
+                    let reg_idx = ((tbl_r0 as u8).wrapping_add(k)) & 31;
+                    args.push(arena.reg(Reg::VLo(reg_idx)));
+                    args.push(arena.reg(Reg::VHi(reg_idx)));
+                }
+                let (lo_n, hi_n) = if is_tbx { ("tbx_lo", "tbx_hi") } else { ("tbl_lo", "tbl_hi") };
+                let r_lo = arena.intrinsic(lo_n, args.clone());
+                let r_hi = if vsz == SIMDSizeCode::Q {
+                    arena.intrinsic(hi_n, args)
+                } else {
+                    arena.const_u64(0)
+                };
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::BFM => {
+            let sz = dest_size(&ops[0]);
+            let width = if sz == SizeCode::W { 32u32 } else { 64u32 };
+            let width_mask = if width == 32 { 0xFFFF_FFFFu64 } else { u64::MAX };
+            let dst_cur = eval_operand(arena, &ops[0], pc, false);
+            let src = eval_operand(arena, &ops[1], pc, false);
+            if let (Operand::Immediate(immr), Operand::Immediate(imms)) = (ops[2], ops[3]) {
+                let res = if imms >= immr {
+                    let span = imms - immr + 1;
+                    if span >= width {
+                        src
+                    } else {
+                        let span_mask = (1u64 << span) - 1;
+                        let sh = arena.const_u64(u64::from(immr));
+                        let extracted = arena.binop(BinOp::Lsr, src, sh);
+                        let sm_id = arena.const_u64(span_mask);
+                        let bits = arena.binop(BinOp::And, extracted, sm_id);
+                        let clr_mask = arena.const_u64((!span_mask) & width_mask);
+                        let kept = arena.binop(BinOp::And, dst_cur, clr_mask);
+                        arena.binop(BinOp::Or, kept, bits)
+                    }
+                } else {
+                    let lsb = width - immr;
+                    let span = imms + 1;
+                    let span_mask = if span >= 64 { u64::MAX } else { (1u64 << span) - 1 };
+                    let sm_id = arena.const_u64(span_mask);
+                    let src_bits = arena.binop(BinOp::And, src, sm_id);
+                    let sh = arena.const_u64(u64::from(lsb));
+                    let placed = arena.binop(BinOp::Shl, src_bits, sh);
+                    let field_mask = span_mask.wrapping_shl(lsb) & width_mask;
+                    let clr_mask = arena.const_u64((!field_mask) & width_mask);
+                    let kept = arena.binop(BinOp::And, dst_cur, clr_mask);
+                    arena.binop(BinOp::Or, kept, placed)
+                };
+                write_dest(arena, &ops[0], res, &mut stmts);
+            }
+        }
         Opcode::UBFM | Opcode::SBFM => {
             let sz = dest_size(&ops[0]);
             let width = if sz == SizeCode::W { 32u32 } else { 64u32 };
@@ -1029,7 +1341,33 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
             }
         }
 
-        Opcode::LDR | Opcode::LDUR | Opcode::LDRB | Opcode::LDURB | Opcode::LDRH | Opcode::LDURH | Opcode::LDRSW | Opcode::LDURSW | Opcode::LDRSB | Opcode::LDURSB | Opcode::LDRSH | Opcode::LDURSH => {
+        Opcode::LDR
+        | Opcode::LDUR
+        | Opcode::LDRB
+        | Opcode::LDURB
+        | Opcode::LDRH
+        | Opcode::LDURH
+        | Opcode::LDRSW
+        | Opcode::LDURSW
+        | Opcode::LDRSB
+        | Opcode::LDURSB
+        | Opcode::LDRSH
+        | Opcode::LDURSH
+        | Opcode::LDAR
+        | Opcode::LDARB
+        | Opcode::LDARH
+        | Opcode::LDLAR
+        | Opcode::LDLARB
+        | Opcode::LDLARH
+        | Opcode::LDAPR
+        | Opcode::LDAPRB
+        | Opcode::LDAPRH
+        | Opcode::LDXR
+        | Opcode::LDXRB
+        | Opcode::LDXRH
+        | Opcode::LDAXR
+        | Opcode::LDAXRB
+        | Opcode::LDAXRH => {
             let (addr, post_wb) = resolve_mem_addr(arena, &ops[1], pc, &mut stmts);
             if is_simd_op(&ops[0]) {
                 if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
@@ -1048,9 +1386,9 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
                 }
             } else {
                 let (bytes, signed) = match inst.opcode {
-                    Opcode::LDRB | Opcode::LDURB => (1, false),
+                    Opcode::LDRB | Opcode::LDURB | Opcode::LDARB | Opcode::LDLARB | Opcode::LDAPRB | Opcode::LDXRB | Opcode::LDAXRB => (1, false),
                     Opcode::LDRSB | Opcode::LDURSB => (1, true),
-                    Opcode::LDRH | Opcode::LDURH => (2, false),
+                    Opcode::LDRH | Opcode::LDURH | Opcode::LDARH | Opcode::LDLARH | Opcode::LDAPRH | Opcode::LDXRH | Opcode::LDAXRH => (2, false),
                     Opcode::LDRSH | Opcode::LDURSH => (2, true),
                     Opcode::LDRSW | Opcode::LDURSW => (4, true),
                     _ => (if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 }, false),
@@ -1062,7 +1400,7 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
                 stmts.push(wb);
             }
         }
-        Opcode::LDP | Opcode::LDPSW => {
+        Opcode::LDP | Opcode::LDPSW | Opcode::LDNP | Opcode::LDXP | Opcode::LDAXP => {
             let (base_addr, post_wb) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
             if is_simd_op(&ops[0]) {
                 if let (Some((rt1, vsz, _)), Some((rt2, _, _))) = (simd_reg_info(&ops[0]), simd_reg_info(&ops[1])) {
@@ -1104,7 +1442,19 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
                 stmts.push(wb);
             }
         }
-        Opcode::STR | Opcode::STUR | Opcode::STRB | Opcode::STURB | Opcode::STRH | Opcode::STURH | Opcode::STRW => {
+        Opcode::STR
+        | Opcode::STUR
+        | Opcode::STRB
+        | Opcode::STURB
+        | Opcode::STRH
+        | Opcode::STURH
+        | Opcode::STRW
+        | Opcode::STLR
+        | Opcode::STLRB
+        | Opcode::STLRH
+        | Opcode::STLLR
+        | Opcode::STLLRB
+        | Opcode::STLLRH => {
             let (addr, post_wb) = resolve_mem_addr(arena, &ops[1], pc, &mut stmts);
             if is_simd_op(&ops[0]) {
                 let (lo, hi, vsz) = read_simd_pair(arena, &ops[0]);
@@ -1120,8 +1470,8 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
             } else {
                 let val = eval_operand(arena, &ops[0], pc, false);
                 let bytes = match inst.opcode {
-                    Opcode::STRB | Opcode::STURB => 1,
-                    Opcode::STRH | Opcode::STURH => 2,
+                    Opcode::STRB | Opcode::STURB | Opcode::STLRB | Opcode::STLLRB => 1,
+                    Opcode::STRH | Opcode::STURH | Opcode::STLRH | Opcode::STLLRH => 2,
                     Opcode::STRW => 4,
                     _ => if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 },
                 };
@@ -1131,7 +1481,68 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
                 stmts.push(wb);
             }
         }
-        Opcode::STP => {
+        Opcode::STXR | Opcode::STXRB | Opcode::STXRH | Opcode::STLXR | Opcode::STLXRB | Opcode::STLXRH => {
+            let val = eval_operand(arena, &ops[1], pc, false);
+            let (addr, _) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
+            let bytes = match inst.opcode {
+                Opcode::STXRB | Opcode::STLXRB => 1,
+                Opcode::STXRH | Opcode::STLXRH => 2,
+                _ => if dest_size(&ops[1]) == SizeCode::W { 4 } else { 8 },
+            };
+            stmts.push(Stmt::Store { addr, val, bytes });
+            let ok = arena.const_u64(0);
+            write_dest(arena, &ops[0], ok, &mut stmts);
+        }
+        Opcode::STXP | Opcode::STLXP => {
+            let v1 = eval_operand(arena, &ops[1], pc, false);
+            let v2 = eval_operand(arena, &ops[2], pc, false);
+            let (base_addr, _) = resolve_mem_addr(arena, &ops[3], pc, &mut stmts);
+            let elem_bytes: u8 = if dest_size(&ops[1]) == SizeCode::W { 4 } else { 8 };
+            let off_expr = arena.const_u64(u64::from(elem_bytes));
+            let addr2 = arena.binop(BinOp::Add, base_addr, off_expr);
+            stmts.push(Stmt::Store { addr: base_addr, val: v1, bytes: elem_bytes });
+            stmts.push(Stmt::Store { addr: addr2, val: v2, bytes: elem_bytes });
+            let ok = arena.const_u64(0);
+            write_dest(arena, &ops[0], ok, &mut stmts);
+        }
+        Opcode::CAS(_) | Opcode::CASB(_) | Opcode::CASH(_) => {
+            let cmp_val = eval_operand(arena, &ops[0], pc, false);
+            let new_val = eval_operand(arena, &ops[1], pc, false);
+            let (addr, _) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
+            let bytes = match inst.opcode {
+                Opcode::CASB(_) => 1,
+                Opcode::CASH(_) => 2,
+                _ => if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 },
+            };
+            let old_val = arena.load(addr, bytes, false);
+            let eq = arena.binop(BinOp::Eq, old_val, cmp_val);
+            let stored = arena.select(eq, new_val, old_val);
+            stmts.push(Stmt::Store { addr, val: stored, bytes });
+            write_dest(arena, &ops[0], old_val, &mut stmts);
+        }
+        Opcode::SWP(_) | Opcode::SWPB(_) | Opcode::SWPH(_) | Opcode::LDADD(_) | Opcode::LDADDB(_) | Opcode::LDADDH(_) | Opcode::LDCLR(_) | Opcode::LDCLRB(_) | Opcode::LDCLRH(_) | Opcode::LDEOR(_) | Opcode::LDEORB(_) | Opcode::LDEORH(_) | Opcode::LDSET(_) | Opcode::LDSETB(_) | Opcode::LDSETH(_) => {
+            let src_val = eval_operand(arena, &ops[0], pc, false);
+            let (addr, _) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
+            let bytes = match inst.opcode {
+                Opcode::SWPB(_) | Opcode::LDADDB(_) | Opcode::LDCLRB(_) | Opcode::LDEORB(_) | Opcode::LDSETB(_) => 1,
+                Opcode::SWPH(_) | Opcode::LDADDH(_) | Opcode::LDCLRH(_) | Opcode::LDEORH(_) | Opcode::LDSETH(_) => 2,
+                _ => if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 },
+            };
+            let old_val = arena.load(addr, bytes, false);
+            let new_mem = match inst.opcode {
+                Opcode::SWP(_) | Opcode::SWPB(_) | Opcode::SWPH(_) => src_val,
+                Opcode::LDADD(_) | Opcode::LDADDB(_) | Opcode::LDADDH(_) => arena.binop(BinOp::Add, old_val, src_val),
+                Opcode::LDCLR(_) | Opcode::LDCLRB(_) | Opcode::LDCLRH(_) => {
+                    let ns = arena.unop(UnOp::Not, src_val);
+                    arena.binop(BinOp::And, old_val, ns)
+                }
+                Opcode::LDEOR(_) | Opcode::LDEORB(_) | Opcode::LDEORH(_) => arena.binop(BinOp::Xor, old_val, src_val),
+                _ => arena.binop(BinOp::Or, old_val, src_val),
+            };
+            stmts.push(Stmt::Store { addr, val: new_mem, bytes });
+            write_dest(arena, &ops[1], old_val, &mut stmts);
+        }
+        Opcode::STP | Opcode::STNP => {
             let (base_addr, post_wb) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
             if is_simd_op(&ops[0]) {
                 let (v1_lo, v1_hi, vsz) = read_simd_pair(arena, &ops[0]);
@@ -1230,6 +1641,19 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
         }
         Opcode::RET => {
             branch = BranchKind::Ret;
+        }
+        Opcode::SVC => {
+            let imm = eval_operand(arena, &ops[0], pc, false);
+            stmts.push(Stmt::Call {
+                target: imm,
+                symbol: Some("svc".to_string()),
+                ins_addr: pc,
+            });
+            let ret_val = arena.unknown(format!("svc_ret_{pc:#x}"));
+            write_gpr(arena, SizeCode::X, 0, false, ret_val, &mut stmts);
+        }
+        Opcode::BRK => {
+            stmts.push(Stmt::Comment(format!("brk @ {pc:#x}: {inst}")));
         }
         _ => {
             stmts.push(Stmt::Comment(format!("unmodeled @ {pc:#x}: {inst}")));

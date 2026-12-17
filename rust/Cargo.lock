@@ -9,6 +9,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aegis-arm64"
+version = "1.0.0"
+dependencies = [
+ "batsat",
+ "clap",
+ "egg",
+ "flate2",
+ "goblin",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "yaxpeax-arch",
+ "yaxpeax-arm",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -437,23 +454,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "pushan-arm64"
-version = "0.4.0"
-dependencies = [
- "batsat",
- "clap",
- "egg",
- "flate2",
- "goblin",
- "rayon",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "yaxpeax-arch",
- "yaxpeax-arm",
 ]
 
 [[package]]

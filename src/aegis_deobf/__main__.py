@@ -1,4 +1,4 @@
-"""CLI entrypoint for python -m pushan_mcp."""
+"""CLI entrypoint for python -m aegis_deobf."""
 
 from .server import main
 

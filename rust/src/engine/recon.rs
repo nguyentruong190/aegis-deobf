@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::Serialize;
-use yaxpeax_arm::armv8::a64::Opcode;
+use yaxpeax_arm::armv8::a64::{Opcode, Operand, SizeCode};
 
 use crate::arm64::decode::decode_bytes;
 use crate::loader::BinaryImage;
@@ -38,69 +39,143 @@ struct FuncRange {
     name: String,
 }
 
-fn collect_function_ranges(image: &BinaryImage) -> Vec<FuncRange> {
-    let mut ranges = Vec::new();
-    let mut sym_starts: Vec<(u64, u64, String)> = image
-        .symbols
-        .iter()
-        .filter(|s| s.vaddr != 0 && image.is_executable(s.vaddr))
-        .map(|s| (s.vaddr, s.size, s.name.clone()))
-        .collect();
-    sym_starts.sort_by_key(|x| x.0);
-    sym_starts.dedup_by_key(|x| x.0);
+fn is_bti_hint(inst: &yaxpeax_arm::armv8::a64::Instruction) -> bool {
+    inst.opcode == Opcode::HINT
+        && matches!(
+            (inst.operands[0], inst.operands[1]),
+            (Operand::ControlReg(4), Operand::Immediate(0 | 2 | 4 | 6))
+        )
+}
 
-    if !sym_starts.is_empty() {
-        for (i, (start, size, name)) in sym_starts.iter().enumerate() {
-            let next_start = sym_starts.get(i + 1).map(|x| x.0).unwrap_or(u64::MAX);
-            let max_span = 0x20000u64; // cap per-function scan at 128 KB
-            let end = if *size > 0 {
-                start.saturating_add(*size).min(next_start)
-            } else {
-                start.saturating_add(max_span).min(next_start)
-            };
-            if end > *start {
-                ranges.push(FuncRange {
-                    start: *start,
-                    end,
-                    name: name.clone(),
-                });
-            }
+fn is_arm64_prologue(inst: &yaxpeax_arm::armv8::a64::Instruction, prev_was_terminator: bool) -> bool {
+    match inst.opcode {
+        Opcode::PACIASP | Opcode::PACIBSP | Opcode::PACIAZ | Opcode::PACIBZ => true,
+        Opcode::HINT => is_bti_hint(inst),
+        Opcode::STP => {
+            matches!(
+                (inst.operands[0], inst.operands[1], inst.operands[2]),
+                (
+                    Operand::Register(SizeCode::X, 29),
+                    Operand::Register(SizeCode::X, 30),
+                    Operand::RegPreIndex(31, off, true)
+                ) if off < 0
+            )
         }
-        return ranges;
+        Opcode::SUB if prev_was_terminator => {
+            matches!(
+                (inst.operands[0], inst.operands[1]),
+                (Operand::RegisterOrSP(SizeCode::X, 31), Operand::RegisterOrSP(SizeCode::X, 31))
+            )
+        }
+        _ => false,
+    }
+}
+
+fn collect_function_ranges(image: &BinaryImage) -> Vec<FuncRange> {
+    // 1. Seed with all known executable symbol addresses & sizes.
+    let mut addr_meta: BTreeMap<u64, (Option<u64>, String)> = BTreeMap::new();
+    for sym in &image.symbols {
+        if sym.vaddr != 0 && image.is_executable(sym.vaddr) {
+            let sz = if sym.size > 0 { Some(sym.size) } else { None };
+            addr_meta
+                .entry(sym.vaddr)
+                .or_insert_with(|| (sz, sym.name.clone()));
+        }
     }
 
-    // Fallback for stripped binaries: scan executable sections in RET-delimited chunks.
-    for sec in &image.sections {
-        if !sec.executable || sec.file_size < 4 {
-            continue;
+    // 2. Also scan executable sections (or executable PT_LOAD segments if stripped headers)
+    //    for hidden internal functions (PAC/BTI, STP x29,x30,[sp,#-N]!, post-RET prologues).
+    let mut exec_regions: Vec<(u64, u64)> = image
+        .sections
+        .iter()
+        .filter(|s| {
+            s.executable
+                && s.file_size >= 4
+                && s.name != ".plt"
+                && !s.name.contains("stubs")
+        })
+        .map(|s| (s.vaddr, s.vaddr.saturating_add(s.file_size as u64)))
+        .collect();
+
+    if exec_regions.is_empty() {
+        for seg in &image.segments {
+            if seg.executable && seg.file_size >= 4 {
+                exec_regions.push((seg.vaddr, seg.vaddr.saturating_add(seg.file_size as u64)));
+            }
         }
-        let mut cur_start = sec.vaddr;
-        let end = sec.vaddr.saturating_add(sec.file_size as u64);
-        let mut pos = cur_start;
-        while pos + 4 <= end {
-            if let Some(bytes) = image.read_bytes(pos, 4) {
-                if let Some(inst) = decode_bytes(bytes) {
-                    if inst.opcode == Opcode::RET {
-                        ranges.push(FuncRange {
-                            start: cur_start,
-                            end: pos + 4,
-                            name: format!("sub_{cur_start:x}"),
-                        });
-                        cur_start = pos + 4;
-                    }
+    }
+
+    for &(reg_start, reg_end) in &exec_regions {
+        let mut pos = reg_start;
+        let mut prev_term = true;
+        let mut in_entry_prologue = false;
+        let mut cur_chunk_start = reg_start;
+        while pos + 4 <= reg_end {
+            let Some(bytes) = image.read_bytes(pos, 4) else {
+                prev_term = true;
+                in_entry_prologue = false;
+                pos += 4;
+                cur_chunk_start = pos;
+                continue;
+            };
+            if let Some(inst) = decode_bytes(bytes) {
+                let starts_fn = is_arm64_prologue(&inst, prev_term);
+                if starts_fn && !in_entry_prologue {
+                    addr_meta
+                        .entry(pos)
+                        .or_insert_with(|| (None, format!("sub_{pos:x}")));
+                } else if prev_term && cur_chunk_start == pos {
+                    addr_meta
+                        .entry(pos)
+                        .or_insert_with(|| (None, format!("sub_{pos:x}")));
                 }
+                in_entry_prologue = is_bti_hint(&inst)
+                    || matches!(
+                        inst.opcode,
+                        Opcode::PACIASP | Opcode::PACIBSP | Opcode::PACIAZ | Opcode::PACIBZ
+                    );
+                prev_term = matches!(
+                    inst.opcode,
+                    Opcode::RET | Opcode::BR | Opcode::B | Opcode::BRK
+                ) || (inst.opcode == Opcode::HINT && !is_bti_hint(&inst));
+                if inst.opcode == Opcode::RET {
+                    cur_chunk_start = pos + 4;
+                    in_entry_prologue = false;
+                }
+            } else {
+                prev_term = true;
+                in_entry_prologue = false;
+                cur_chunk_start = pos + 4;
             }
             pos += 4;
         }
-        if cur_start < end {
+    }
+
+    let entries: Vec<(u64, Option<u64>, String)> = addr_meta
+        .into_iter()
+        .map(|(a, (sz, n))| (a, sz, n))
+        .collect();
+    let max_span = 0x20000u64;
+    let mut ranges = Vec::with_capacity(entries.len());
+    for (i, (start, size_opt, name)) in entries.iter().enumerate() {
+        let next_start = entries.get(i + 1).map(|x| x.0).unwrap_or(u64::MAX);
+        let reg_limit = exec_regions
+            .iter()
+            .find(|&&(lo, hi)| *start >= lo && *start < hi)
+            .map(|&(_, hi)| hi)
+            .unwrap_or(next_start);
+        let natural_end = size_opt
+            .map(|s| start.saturating_add(s))
+            .unwrap_or_else(|| start.saturating_add(max_span));
+        let end = natural_end.min(next_start).min(reg_limit).min(start.saturating_add(max_span));
+        if end > *start {
             ranges.push(FuncRange {
-                start: cur_start,
+                start: *start,
                 end,
-                name: format!("sub_{cur_start:x}"),
+                name: name.clone(),
             });
         }
     }
-
     ranges
 }
 

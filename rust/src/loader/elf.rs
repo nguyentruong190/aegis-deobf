@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use goblin::elf::header::EM_AARCH64;
 use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD};
+use goblin::elf::reloc::R_AARCH64_RELATIVE;
 use goblin::elf::section_header::{SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS};
 use goblin::elf::Elf;
 
@@ -91,15 +92,31 @@ pub fn load_elf64_arm64(path: String, data: Vec<u8>) -> Result<BinaryImage, Load
         });
     }
 
-    // Map GOT/PLT relocations back to imported symbol names so BL/BR indirect GOT calls resolve symbolically.
+    // Map GOT/PLT relocations back to imported symbol names so BL/BR indirect GOT calls resolve symbolically,
+    // and collect R_AARCH64_RELATIVE entries so static vtables/.data.rel.ro pointer tables resolve cleanly.
     let mut got_names = BTreeMap::new();
+    let mut reloc_relative = Vec::new();
     for reloc in elf.pltrelocs.iter().chain(elf.dynrelas.iter()) {
+        if reloc.r_type == R_AARCH64_RELATIVE {
+            reloc_relative.push((reloc.r_offset, reloc.r_addend.unwrap_or(0)));
+        }
         if let Some(sym) = elf.dynsyms.get(reloc.r_sym) {
             if let Some(name) = elf.dynstrtab.get_at(sym.st_name) {
                 if !name.is_empty() {
                     got_names.insert(reloc.r_offset, name.to_string());
                 }
             }
+        }
+    }
+
+    let mut extra_ro_ranges = Vec::new();
+    for sec in &sections {
+        if sec.size > 0
+            && (sec.name == ".data.rel.ro"
+                || sec.name == ".data.rel.ro.local"
+                || (sec.name == ".got" && !sec.writable))
+        {
+            extra_ro_ranges.push((sec.vaddr, sec.vaddr.saturating_add(sec.size)));
         }
     }
 
@@ -112,15 +129,18 @@ pub fn load_elf64_arm64(path: String, data: Vec<u8>) -> Result<BinaryImage, Load
         arch: "aarch64".to_string(),
         bits: 64,
         base_addr,
+        orig_base: base_addr,
         entry_point,
         data,
         segments,
         sections,
         symbols,
         addr_to_sym: got_names,
-        extra_ro_ranges: Vec::new(),
+        extra_ro_ranges,
         overlays: Vec::new(),
+        reloc_relative,
     };
+    image.apply_relative_relocations();
     for sym in &image.symbols {
         if sym.vaddr != 0 && !sym.name.is_empty() {
             image

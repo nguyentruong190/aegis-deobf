@@ -147,6 +147,7 @@ pub struct BinaryImage {
     pub arch: String,
     pub bits: u8,
     pub base_addr: u64,
+    pub orig_base: u64,
     pub entry_point: Option<u64>,
     pub data: Vec<u8>,
     pub segments: Vec<Segment>,
@@ -155,6 +156,7 @@ pub struct BinaryImage {
     pub addr_to_sym: BTreeMap<u64, String>,
     pub extra_ro_ranges: Vec<(u64, u64)>,
     pub overlays: Vec<MemOverlay>,
+    pub reloc_relative: Vec<(u64, i64)>,
 }
 
 impl BinaryImage {
@@ -189,6 +191,7 @@ impl BinaryImage {
                 arch: "aarch64".to_string(),
                 bits: 64,
                 base_addr: base,
+                orig_base: base,
                 entry_point: Some(base),
                 segments: vec![Segment {
                     name: "RAW".to_string(),
@@ -214,6 +217,7 @@ impl BinaryImage {
                 addr_to_sym: BTreeMap::new(),
                 extra_ro_ranges: Vec::new(),
                 overlays: Vec::new(),
+                reloc_relative: Vec::new(),
                 data,
             });
         }
@@ -288,6 +292,44 @@ impl BinaryImage {
             .map(|(&k, v)| (k.wrapping_add(delta), v.clone()))
             .collect();
         self.addr_to_sym = shifted;
+        self.apply_relative_relocations();
+    }
+
+    pub fn apply_relative_relocations(&mut self) {
+        if self.reloc_relative.is_empty() {
+            return;
+        }
+        let load_bias = self.base_addr.wrapping_sub(self.orig_base);
+        let relocs = self.reloc_relative.clone();
+        for (orig_off, addend) in relocs {
+            let target_va = orig_off.wrapping_add(load_bias);
+            let resolved = load_bias.wrapping_add_signed(addend);
+            if let Some((file_off, avail)) = self.vaddr_to_file_offset(target_va) {
+                if avail >= 8 && file_off + 8 <= self.data.len() {
+                    self.data[file_off..file_off + 8].copy_from_slice(&resolved.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn mark_bytecode_regions(&mut self, min_entropy: f64, explicit_ranges: &[(u64, u64)]) {
+        for &(lo, hi) in explicit_ranges {
+            if hi > lo && !self.extra_ro_ranges.contains(&(lo, hi)) {
+                self.extra_ro_ranges.push((lo, hi));
+            }
+        }
+        for sec in &self.sections {
+            if sec.size == 0 || sec.executable {
+                continue;
+            }
+            if sec.entropy >= min_entropy {
+                let lo = sec.vaddr;
+                let hi = sec.vaddr.saturating_add(sec.size);
+                if !self.extra_ro_ranges.contains(&(lo, hi)) {
+                    self.extra_ro_ranges.push((lo, hi));
+                }
+            }
+        }
     }
 
     pub fn add_overlay(&mut self, vaddr: u64, bytes: Vec<u8>, readonly: bool, executable: bool) {

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-from .config import PushanConfig, detect_environment, find_arm64_bin, load_config, win_to_wsl_path
+from .config import AegisConfig, detect_environment, find_arm64_bin, load_config, win_to_wsl_path
 from .dump_reader import parse_eval_output, parse_pushan_progress
 from .script_gen import generate_pushan_script
 
@@ -147,7 +147,7 @@ def _popen_session_kwargs() -> dict[str, Any]:
 class JobManager:
     """Manages background PUSHAN deobfuscation and evaluation jobs across local, Docker, and WSL."""
 
-    def __init__(self, config: PushanConfig | None = None) -> None:
+    def __init__(self, config: AegisConfig | None = None) -> None:
         self.config = config or load_config()
         self._jobs: dict[str, JobRecord] = {}
         self._lock = threading.Lock()
@@ -844,8 +844,8 @@ class JobManager:
         exe = find_arm64_bin(self.config)
         if not exe:
             raise FileNotFoundError(
-                "pushan-arm64 binary not found. Build it with `cd rust && cargo build --release` "
-                "or set PUSHAN_ARM64_BIN."
+                "aegis-arm64 binary not found. Build it with `cd rust && cargo build --release` "
+                "or set AEGIS_ARM64_BIN."
             )
         return exe
 
@@ -860,7 +860,7 @@ class JobManager:
         )
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            raise RuntimeError(f"pushan-arm64 failed: {err_msg}")
+            raise RuntimeError(f"aegis-arm64 failed: {err_msg}")
         return json.loads(proc.stdout)
 
     def run_arm64_recon(
@@ -896,6 +896,21 @@ class JobManager:
         w = max(1, min(64, int(width)))
         return self._run_arm64_json(["prove-predicate", expr, "--width", str(w)], timeout_sec=30)
 
+    def run_arm64_evaluate_cfg(
+        self,
+        *,
+        recovered_gz: str,
+        reference_gz: str,
+    ) -> dict[str, Any]:
+        """Compute exact/WL-kernel/GED structural metrics between two .json.gz CFG dumps."""
+        rec = Path(recovered_gz).resolve()
+        ref = Path(reference_gz).resolve()
+        if not rec.is_file():
+            raise FileNotFoundError(f"Recovered CFG dump not found: {recovered_gz}")
+        if not ref.is_file():
+            raise FileNotFoundError(f"Reference CFG dump not found: {reference_gz}")
+        return self._run_arm64_json(["evaluate-cfg", str(rec), str(ref)], timeout_sec=60)
+
     def run_arm64_deobfuscate(
         self,
         *,
@@ -904,6 +919,13 @@ class JobManager:
         stop_addrs: list[str] | None = None,
         init_regs: dict[str, str] | None = None,
         vpc_reg: str | None = None,
+        vsp_reg: str | None = None,
+        vpc_mem_loc: str | None = None,
+        bytecode_regions: list[str] | None = None,
+        min_entropy: float = 6.8,
+        auto_vpc_finder: bool = True,
+        unroll_same_vpc_loop: bool = False,
+        structured_c: bool = True,
         max_steps: int = 4000,
         max_unroll: int = 64,
         max_blocks: int = 512,
@@ -933,6 +955,8 @@ class JobManager:
             str(resolved),
             "--start-addr",
             str(start_addr),
+            "--min-entropy",
+            str(float(min_entropy)),
             "--max-steps",
             str(max(1, int(max_steps))),
             "--max-unroll",
@@ -950,6 +974,18 @@ class JobManager:
             args.extend(["--init-reg", f"{reg_name}={reg_val}"])
         if vpc_reg:
             args.extend(["--vpc-reg", vpc_reg])
+        if vsp_reg:
+            args.extend(["--vsp-reg", vsp_reg])
+        if vpc_mem_loc:
+            args.extend(["--vpc-mem", vpc_mem_loc])
+        for br in bytecode_regions or []:
+            args.extend(["--bytecode-range", str(br)])
+        if not auto_vpc_finder:
+            args.append("--no-auto-vpc")
+        if unroll_same_vpc_loop:
+            args.append("--unroll-same-vpc")
+        if not structured_c:
+            args.append("--flat-ir")
         if not simplify_mba:
             args.append("--no-mba")
         if not use_smt:

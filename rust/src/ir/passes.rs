@@ -14,6 +14,8 @@ pub struct OptStats {
     pub stmts_before: usize,
     pub stmts_after: usize,
     pub dead_stmts_eliminated: usize,
+    pub dead_stores_eliminated: usize,
+    pub same_branches_removed: usize,
     pub stores_forwarded: usize,
     pub mba_exprs_simplified: usize,
 }
@@ -205,6 +207,13 @@ fn local_forward_and_store_pass(
                     changed = true;
                 }
             }
+            Terminator::Switch { index, .. } => {
+                let si = substitute_expr(arena, *index, &reg_env, &temp_env, &mut term_memo);
+                if si != *index {
+                    *index = si;
+                    changed = true;
+                }
+            }
             Terminator::Jump(_) | Terminator::Ret | Terminator::Unreachable => {}
         }
     }
@@ -250,7 +259,9 @@ fn dead_assignment_elimination(
 
             let mut cur = out_m;
             match &block.term {
-                Terminator::CondBranch { cond, .. } | Terminator::IndirectBranch { target: cond, .. } => {
+                Terminator::CondBranch { cond, .. }
+                | Terminator::IndirectBranch { target: cond, .. }
+                | Terminator::Switch { index: cond, .. } => {
                     cur |= arena.collect_regs(*cond);
                 }
                 _ => {}
@@ -298,7 +309,9 @@ fn dead_assignment_elimination(
             let mut live_regs = out_mask;
             let mut live_temps: HashSet<u32> = HashSet::new();
             match &block.term {
-                Terminator::CondBranch { cond, .. } | Terminator::IndirectBranch { target: cond, .. } => {
+                Terminator::CondBranch { cond, .. }
+                | Terminator::IndirectBranch { target: cond, .. }
+                | Terminator::Switch { index: cond, .. } => {
                     live_regs |= arena.collect_regs(*cond);
                     arena.collect_temps(*cond, &mut live_temps);
                 }
@@ -416,6 +429,233 @@ fn prune_and_coalesce(cfg: &mut CfgGraph) -> bool {
     changed
 }
 
+fn expr_may_read_addr(arena: &ExprArena, id: ExprId, target_va: u64, target_bytes: u8) -> bool {
+    let target_end = target_va.saturating_add(u64::from(target_bytes));
+    let mut stack = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        match arena.get(cur) {
+            Expr::Load { addr, bytes, .. } => {
+                match arena.get(*addr) {
+                    Expr::Const(c) => {
+                        let lo = *c;
+                        let hi = lo.saturating_add(u64::from(*bytes));
+                        if lo < target_end && target_va < hi {
+                            return true;
+                        }
+                    }
+                    _ => return true, // May alias unknown/symbolic pointer.
+                }
+                stack.push(*addr);
+            }
+            Expr::UnOp(_, a) => stack.push(*a),
+            Expr::BinOp(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Expr::Select(c, t, f) => {
+                stack.push(*c);
+                stack.push(*t);
+                stack.push(*f);
+            }
+            Expr::Intrinsic { args, .. } => stack.extend(args.iter().copied()),
+            Expr::Const(_) | Expr::Reg(_) | Expr::Temp(_) | Expr::Unknown(_) => {}
+        }
+    }
+    false
+}
+
+fn stmt_may_read_addr(arena: &ExprArena, stmt: &Stmt, va: u64, bytes: u8) -> bool {
+    match stmt {
+        Stmt::AssignReg { val, .. } | Stmt::AssignTemp { val, .. } => expr_may_read_addr(arena, *val, va, bytes),
+        Stmt::Store { addr, val, .. } => {
+            expr_may_read_addr(arena, *addr, va, bytes) || expr_may_read_addr(arena, *val, va, bytes)
+        }
+        Stmt::Call { .. } => true, // Calls may inspect/clobber memory.
+        Stmt::Comment(_) => false,
+    }
+}
+
+fn term_may_read_addr(arena: &ExprArena, term: &Terminator, va: u64, bytes: u8) -> bool {
+    match term {
+        Terminator::CondBranch { cond, .. } => expr_may_read_addr(arena, *cond, va, bytes),
+        Terminator::IndirectBranch { target, .. } => expr_may_read_addr(arena, *target, va, bytes),
+        Terminator::Switch { index, .. } => expr_may_read_addr(arena, *index, va, bytes),
+        Terminator::Jump(_) | Terminator::Ret | Terminator::Unreachable => false,
+    }
+}
+
+fn global_dead_store_elimination(cfg: &mut CfgGraph, arena: &ExprArena, stats: &mut OptStats) -> bool {
+    // Collect distinct constant store slots that are written in the CFG.
+    let mut slots: Vec<(u64, u8)> = Vec::new();
+    let mut slot_seen = HashSet::new();
+    for block in cfg.blocks.values() {
+        for s in &block.stmts {
+            if let Stmt::Store { addr, bytes, .. } = s {
+                if let Expr::Const(va) = arena.get(*addr) {
+                    if slot_seen.insert((*va, *bytes)) {
+                        slots.push((*va, *bytes));
+                    }
+                }
+            }
+        }
+    }
+    if slots.is_empty() {
+        return false;
+    }
+
+    let block_ids: Vec<u64> = cfg.blocks.keys().copied().collect();
+    let mut dead_stores = 0usize;
+
+    for (va, bytes) in slots.into_iter().take(128) {
+        let mut dead_in: HashMap<u64, bool> = block_ids.iter().map(|&id| (id, false)).collect();
+        let mut dead_out: HashMap<u64, bool> = block_ids.iter().map(|&id| (id, false)).collect();
+
+        // Backward must-overwrite dataflow (fixed point).
+        let mut df_changed = true;
+        while df_changed {
+            df_changed = false;
+            for &bid in block_ids.iter().rev() {
+                let block = &cfg.blocks[&bid];
+                let out_d = match &block.term {
+                    Terminator::Ret | Terminator::Unreachable | Terminator::IndirectBranch { .. } => false,
+                    term => {
+                        let succs = CfgGraph::successors(term);
+                        !succs.is_empty() && succs.iter().all(|s| dead_in.get(s).copied().unwrap_or(false))
+                    }
+                };
+                if dead_out[&bid] != out_d {
+                    dead_out.insert(bid, out_d);
+                    df_changed = true;
+                }
+
+                let mut cur_dead = out_d && !term_may_read_addr(arena, &block.term, va, bytes);
+                for stmt in block.stmts.iter().rev() {
+                    if let Stmt::Store { addr, bytes: sb, val } = stmt {
+                        if let Expr::Const(sva) = arena.get(*addr) {
+                            if *sva == va && *sb >= bytes {
+                                // This store kills prior writes ONLY if RHS doesn't read old value first.
+                                cur_dead = !expr_may_read_addr(arena, *val, va, bytes);
+                                continue;
+                            }
+                            // Overwriting non-const or different address might preserve or alias.
+                        }
+                    }
+                    if stmt_may_read_addr(arena, stmt, va, bytes) {
+                        cur_dead = false;
+                    } else if matches!(stmt, Stmt::Store { addr, .. } if !matches!(arena.get(*addr), Expr::Const(_))) {
+                        cur_dead = false;
+                    }
+                }
+                if dead_in[&bid] != cur_dead {
+                    dead_in.insert(bid, cur_dead);
+                    df_changed = true;
+                }
+            }
+        }
+
+        // Rewrite blocks using converged dead_out flags.
+        for &bid in &block_ids {
+            let block = cfg.blocks.get_mut(&bid).unwrap();
+            let mut cur_dead = dead_out[&bid] && !term_may_read_addr(arena, &block.term, va, bytes);
+            let mut kept_rev = Vec::with_capacity(block.stmts.len());
+            for stmt in block.stmts.iter().rev() {
+                if let Stmt::Store { addr, bytes: sb, val } = stmt {
+                    if let Expr::Const(sva) = arena.get(*addr) {
+                        if *sva == va && *sb == bytes && cur_dead && !expr_may_read_addr(arena, *val, va, bytes) {
+                            dead_stores += 1;
+                            continue;
+                        }
+                        if *sva == va && *sb >= bytes {
+                            cur_dead = !expr_may_read_addr(arena, *val, va, bytes);
+                            kept_rev.push(stmt.clone());
+                            continue;
+                        }
+                    }
+                }
+                if stmt_may_read_addr(arena, stmt, va, bytes) {
+                    cur_dead = false;
+                }
+                kept_rev.push(stmt.clone());
+            }
+            kept_rev.reverse();
+            block.stmts = kept_rev;
+        }
+    }
+
+    stats.dead_stores_eliminated += dead_stores;
+    dead_stores > 0
+}
+
+fn stmt_sem_eq(a: &Stmt, b: &Stmt) -> bool {
+    match (a, b) {
+        (
+            Stmt::AssignReg { reg: r1, val: v1, width: w1 },
+            Stmt::AssignReg { reg: r2, val: v2, width: w2 },
+        ) => r1 == r2 && v1 == v2 && w1 == w2,
+        (Stmt::AssignTemp { temp: t1, val: v1 }, Stmt::AssignTemp { temp: t2, val: v2 }) => {
+            t1 == t2 && v1 == v2
+        }
+        (
+            Stmt::Store { addr: a1, val: v1, bytes: b1 },
+            Stmt::Store { addr: a2, val: v2, bytes: b2 },
+        ) => a1 == a2 && v1 == v2 && b1 == b2,
+        (
+            Stmt::Call { target: t1, symbol: s1, .. },
+            Stmt::Call { target: t2, symbol: s2, .. },
+        ) => t1 == t2 && s1 == s2,
+        _ => false,
+    }
+}
+
+fn term_sem_eq(a: &Terminator, b: &Terminator) -> bool {
+    match (a, b) {
+        (Terminator::Jump(x), Terminator::Jump(y)) => x == y,
+        (
+            Terminator::CondBranch { cond: c1, true_target: t1, false_target: f1 },
+            Terminator::CondBranch { cond: c2, true_target: t2, false_target: f2 },
+        ) => c1 == c2 && t1 == t2 && f1 == f2,
+        (
+            Terminator::Switch { index: i1, cases: c1, default: d1 },
+            Terminator::Switch { index: i2, cases: c2, default: d2 },
+        ) => i1 == i2 && c1 == c2 && d1 == d2,
+        (Terminator::Ret, Terminator::Ret) | (Terminator::Unreachable, Terminator::Unreachable) => true,
+        _ => false,
+    }
+}
+
+fn remove_semantically_same_branch(cfg: &mut CfgGraph, stats: &mut OptStats) -> bool {
+    let mut edits = Vec::new();
+    for (&bid, block) in &cfg.blocks {
+        if let Terminator::CondBranch { true_target, false_target, .. } = block.term {
+            if true_target == false_target || true_target == cfg.entry_id || false_target == cfg.entry_id {
+                continue;
+            }
+            if let (Some(bt), Some(bf)) = (cfg.blocks.get(&true_target), cfg.blocks.get(&false_target)) {
+                let stmts_t: Vec<&Stmt> = bt.stmts.iter().filter(|s| !matches!(s, Stmt::Comment(_))).collect();
+                let stmts_f: Vec<&Stmt> = bf.stmts.iter().filter(|s| !matches!(s, Stmt::Comment(_))).collect();
+                if stmts_t.len() == stmts_f.len()
+                    && stmts_t.iter().zip(stmts_f.iter()).all(|(a, b)| stmt_sem_eq(a, b))
+                    && term_sem_eq(&bt.term, &bf.term)
+                {
+                    edits.push((bid, true_target));
+                }
+            }
+        }
+    }
+    let count = edits.len();
+    for (bid, tgt) in edits {
+        if let Some(b) = cfg.blocks.get_mut(&bid) {
+            b.term = Terminator::Jump(tgt);
+        }
+    }
+    stats.same_branches_removed += count;
+    count > 0
+}
+
 pub fn optimize_cfg(
     cfg: &mut CfgGraph,
     arena: &mut ExprArena,
@@ -423,18 +663,35 @@ pub fn optimize_cfg(
     use_egg_mba: bool,
     propagate_regs: bool,
 ) -> OptStats {
+    optimize_cfg_full(cfg, arena, live_out_regs, use_egg_mba, propagate_regs, true)
+}
+
+pub fn optimize_cfg_full(
+    cfg: &mut CfgGraph,
+    arena: &mut ExprArena,
+    live_out_regs: &[Reg],
+    use_egg_mba: bool,
+    propagate_regs: bool,
+    remove_same_branch: bool,
+) -> OptStats {
     let mut stats = OptStats {
         blocks_before: cfg.blocks.len(),
         stmts_before: cfg.stmt_count(),
         ..Default::default()
     };
 
-    for iter in 0..6 {
+    for iter in 0..8 {
         stats.iterations = iter + 1;
         let c1 = local_forward_and_store_pass(cfg, arena, use_egg_mba, propagate_regs, &mut stats);
         let c2 = dead_assignment_elimination(cfg, arena, live_out_regs, &mut stats);
-        let c3 = prune_and_coalesce(cfg);
-        if !c1 && !c2 && !c3 {
+        let c3 = global_dead_store_elimination(cfg, arena, &mut stats);
+        let c4 = if remove_same_branch {
+            remove_semantically_same_branch(cfg, &mut stats)
+        } else {
+            false
+        };
+        let c5 = prune_and_coalesce(cfg);
+        if !c1 && !c2 && !c3 && !c4 && !c5 {
             break;
         }
     }

@@ -3,14 +3,14 @@ requires = ["hatchling>=1.24.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pushan-mcp"
-version = "0.4.0"
-description = "MCP server for PUSHAN (sefcom/pushan) — trace-free deobfuscation of virtualization-obfuscated binaries"
+name = "aegis-deobf"
+version = "1.0.0"
+description = "AEGIS DEOBF: Trace-free ARM64 deobfuscation engine & MCP server for Android .so, iOS Mach-O, and x86 VMProtect/Themida binaries"
 readme = "README.md"
 license = { text = "BSD-2-Clause" }
 requires-python = ">=3.10"
 authors = [{ name = "nguyentruong190" }]
-keywords = ["mcp", "pushan", "angr", "deobfuscation", "vmprotect", "themida", "reverse-engineering"]
+keywords = ["mcp", "aegis-deobf", "arm64", "deobfuscation", "llvm-ollvm", "vmprotect", "themida", "reverse-engineering"]
 dependencies = [
     "mcp>=2.0.0",
 ]
@@ -21,10 +21,10 @@ dev = [
 ]
 
 [project.scripts]
-pushan-mcp = "pushan_mcp.server:main"
+aegis-deobf = "aegis_deobf.server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/pushan_mcp"]
+packages = ["src/aegis_deobf"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

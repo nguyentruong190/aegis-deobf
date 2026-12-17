@@ -5,16 +5,17 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 
-use pushan_arm64::engine::cfg_recovery::{deobfuscate_function, DeobfConfig};
-use pushan_arm64::engine::recon::recon_binary;
-use pushan_arm64::ir::export::{to_idapython, write_deobf_dump_gz};
-use pushan_arm64::ir::mba::simplify_mba_str;
-use pushan_arm64::ir::smt::prove_predicate_str;
-use pushan_arm64::ir::Reg;
-use pushan_arm64::loader::BinaryImage;
+use aegis_arm64::engine::cfg_recovery::{deobfuscate_function, DeobfConfig};
+use aegis_arm64::engine::eval::evaluate_cfg_dumps;
+use aegis_arm64::engine::recon::recon_binary;
+use aegis_arm64::ir::export::{to_idapython, write_deobf_dump_gz};
+use aegis_arm64::ir::mba::simplify_mba_str;
+use aegis_arm64::ir::smt::prove_predicate_str;
+use aegis_arm64::ir::Reg;
+use aegis_arm64::loader::BinaryImage;
 
 #[derive(Parser)]
-#[command(name = "pushan-arm64", version, about = "Trace-free ARM64 deobfuscation engine for Android ELF .so and iOS Mach-O")]
+#[command(name = "aegis-arm64", version, about = "Trace-free ARM64 deobfuscation engine for Android ELF .so and iOS Mach-O")]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,
@@ -51,6 +52,20 @@ enum Command {
         init_regs: Vec<String>,
         #[arg(long)]
         vpc_reg: Option<String>,
+        #[arg(long)]
+        vsp_reg: Option<String>,
+        #[arg(long)]
+        vpc_mem: Option<String>,
+        #[arg(long = "bytecode-range")]
+        bytecode_range: Vec<String>,
+        #[arg(long, default_value_t = 6.8)]
+        min_entropy: f64,
+        #[arg(long, default_value_t = false)]
+        no_auto_vpc: bool,
+        #[arg(long, default_value_t = false)]
+        unroll_same_vpc: bool,
+        #[arg(long, default_value_t = false)]
+        flat_ir: bool,
         #[arg(long, default_value_t = 4000)]
         max_steps: usize,
         #[arg(long, default_value_t = 64)]
@@ -90,6 +105,11 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         width: u8,
     },
+    /// Evaluate structural similarity, WL kernel similarity, GED, and reduction ratio between two .json.gz CFG dumps.
+    EvaluateCfg {
+        recovered: PathBuf,
+        reference: PathBuf,
+    },
 }
 
 fn parse_u64_addr(raw: &str) -> Result<u64, String> {
@@ -112,6 +132,49 @@ fn parse_reg_kv(raw: &str) -> Result<(Reg, u64), String> {
     let reg = Reg::from_name(k).ok_or_else(|| format!("unknown ARM64 register {k:?}"))?;
     let val = parse_u64_addr(v)?;
     Ok((reg, val))
+}
+
+fn parse_signed_offset(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    let (neg, body) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    let mag = parse_u64_addr(body)?;
+    let val = i64::try_from(mag).map_err(|_| format!("offset {raw:?} overflows i64"))?;
+    Ok(if neg { -val } else { val })
+}
+
+fn parse_mem_loc(raw: &str) -> Result<(Reg, i64), String> {
+    let s = raw.trim();
+    let (reg_s, off) = if let Some((r, o)) = s.split_once(':') {
+        (r, parse_signed_offset(o)?)
+    } else if let Some((r, o)) = s.split_once('+') {
+        (r, parse_signed_offset(o)?)
+    } else if let Some((r, o)) = s.split_once('-') {
+        (r, -parse_signed_offset(o)?)
+    } else {
+        (s, 0)
+    };
+    let reg = Reg::from_name(reg_s.trim())
+        .ok_or_else(|| format!("unknown register in --vpc-mem {raw:?}"))?;
+    Ok((reg, off))
+}
+
+fn parse_hex_range(raw: &str) -> Result<(u64, u64), String> {
+    let (lo_s, hi_s) = raw
+        .split_once(':')
+        .or_else(|| raw.split_once('-'))
+        .ok_or_else(|| format!("expected LO:HI for --bytecode-range, got {raw:?}"))?;
+    let lo = parse_u64_addr(lo_s)?;
+    let hi = parse_u64_addr(hi_s)?;
+    if hi <= lo {
+        return Err(format!("invalid --bytecode-range {raw:?}: hi must be > lo"));
+    }
+    Ok((lo, hi))
 }
 
 fn run() -> Result<(), String> {
@@ -144,6 +207,13 @@ fn run() -> Result<(), String> {
             stop_addrs,
             init_regs,
             vpc_reg,
+            vsp_reg,
+            vpc_mem,
+            bytecode_range,
+            min_entropy,
+            no_auto_vpc,
+            unroll_same_vpc,
+            flat_ir,
             max_steps,
             max_unroll,
             max_blocks,
@@ -186,12 +256,30 @@ fn run() -> Result<(), String> {
                 .as_deref()
                 .map(|r| Reg::from_name(r).ok_or_else(|| format!("unknown vpc_reg {r:?}")))
                 .transpose()?;
+            let vsp = vsp_reg
+                .as_deref()
+                .map(|r| Reg::from_name(r).ok_or_else(|| format!("unknown vsp_reg {r:?}")))
+                .transpose()?;
+            let vpc_mem_loc = vpc_mem.as_deref().map(parse_mem_loc).transpose()?;
+            let bytecode_regions = bytecode_range
+                .iter()
+                .map(|s| parse_hex_range(s))
+                .collect::<Result<Vec<_>, _>>()?;
 
             let cfg_opts = DeobfConfig {
                 start_addr: start,
                 stop_addrs: stops,
                 init_regs: parsed_regs,
                 vpc_reg: vpc,
+                vsp_reg: vsp,
+                vpc_mem_loc,
+                auto_vpc_finder: !no_auto_vpc,
+                unroll_same_vpc_loop: unroll_same_vpc,
+                remove_semantically_same_branch: true,
+                split_select_vpc: true,
+                bytecode_regions,
+                min_entropy,
+                structured_c: !flat_ir,
                 max_steps,
                 max_unroll,
                 max_blocks,
@@ -282,6 +370,13 @@ fn run() -> Result<(), String> {
         }
         Command::ProvePredicate { expr, width } => {
             let res = prove_predicate_str(&expr, width)?;
+            println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+        }
+        Command::EvaluateCfg {
+            recovered,
+            reference,
+        } => {
+            let res = evaluate_cfg_dumps(&recovered, &reference)?;
             println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
         }
     }

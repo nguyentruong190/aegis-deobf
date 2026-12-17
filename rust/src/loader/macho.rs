@@ -142,6 +142,7 @@ pub fn load_macho_arm64(path: String, data: Vec<u8>) -> Result<BinaryImage, Load
         arch: "aarch64".to_string(),
         bits: 64,
         base_addr: meta.base_addr,
+        orig_base: meta.base_addr,
         entry_point: meta.entry_point,
         data,
         segments: meta.segments,
@@ -150,6 +151,7 @@ pub fn load_macho_arm64(path: String, data: Vec<u8>) -> Result<BinaryImage, Load
         addr_to_sym: BTreeMap::new(),
         extra_ro_ranges: Vec::new(),
         overlays: Vec::new(),
+        reloc_relative: Vec::new(),
     };
     image.build_symbol_index();
     Ok(image)

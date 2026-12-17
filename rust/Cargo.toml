@@ -1,9 +1,9 @@
 [package]
-name = "pushan-arm64"
-version = "0.4.0"
+name = "aegis-arm64"
+version = "1.0.0"
 edition = "2021"
 license = "BSD-2-Clause"
-description = "Trace-free ARM64 deobfuscation, MBA e-graph simplification, and VM/CFF recovery engine for Android ELF .so and iOS Mach-O binaries"
+description = "AEGIS trace-free ARM64 deobfuscation, MBA e-graph simplification, structured C decompiler, and VM/CFF recovery engine"
 
 [dependencies]
 batsat = "0.6"
