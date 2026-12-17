@@ -5,8 +5,9 @@ use flate2::read::GzDecoder;
 use pushan_arm64::arm64::decode::decode_bytes;
 use pushan_arm64::engine::cfg_recovery::{deobfuscate_function, DeobfConfig};
 use pushan_arm64::engine::recon::recon_binary;
-use pushan_arm64::ir::export::write_deobf_dump_gz;
+use pushan_arm64::ir::export::{to_idapython, write_deobf_dump_gz};
 use pushan_arm64::ir::mba::simplify_mba_str;
+use pushan_arm64::ir::smt::{prove_predicate_str, PredicateVerdict};
 use pushan_arm64::ir::Reg;
 use pushan_arm64::loader::{BinaryImage, Platform};
 
@@ -445,4 +446,341 @@ fn test_ios_macho_arm64_loader_and_deobf() {
     )
     .unwrap();
     assert!(out.report.pseudocode.contains("(x0 + x1)"));
+}
+
+fn enc_nop() -> u32 {
+    0xD503_201F
+}
+fn enc_mul_x(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+fn enc_bl(imm_bytes: i32) -> u32 {
+    let imm26 = ((imm_bytes >> 2) as u32) & 0x03FF_FFFF;
+    0x9400_0000 | imm26
+}
+fn enc_cbz_w(rt: u32, imm_bytes: i32) -> u32 {
+    let imm19 = ((imm_bytes >> 2) as u32) & 0x7FFFF;
+    0x3400_0000 | (imm19 << 5) | (rt & 31)
+}
+fn enc_ldr_q(vt: u32, rn: u32, imm12_scaled: u32) -> u32 {
+    0x3DC0_0000 | ((imm12_scaled & 0xFFF) << 10) | ((rn & 31) << 5) | (vt & 31)
+}
+fn enc_eor_16b(vd: u32, vn: u32, vm: u32) -> u32 {
+    0x6E20_1C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+}
+fn enc_aese(vd: u32, vn: u32) -> u32 {
+    0x4E28_4800 | ((vn & 31) << 5) | (vd & 31)
+}
+fn enc_aesmc(vd: u32, vn: u32) -> u32 {
+    0x4E28_6800 | ((vn & 31) << 5) | (vd & 31)
+}
+fn enc_aesimc(vd: u32, vn: u32) -> u32 {
+    0x4E28_7800 | ((vn & 31) << 5) | (vd & 31)
+}
+fn enc_umov_d0(xd: u32, vn: u32) -> u32 {
+    0x4E08_3C00 | ((vn & 31) << 5) | (xd & 31)
+}
+fn enc_ins_d0_x(vd: u32, xn: u32) -> u32 {
+    0x4E08_1C00 | ((xn & 31) << 5) | (vd & 31)
+}
+
+#[test]
+fn test_runtime_memory_overlay_and_snapshot_vm() {
+    let code_va = 0x1000u64;
+    let ro_va = 0x2000u64;
+    // Tiny VM loop: reads opcode from [x1]++ ; op==1 adds immediate byte, op==0 halts & returns x0.
+    // 0x1000: movz x0, #0
+    // 0x1004: ldrb w8, [x1], #1
+    // 0x1008: cbz w8, +16 (to 0x1018)
+    // 0x100c: ldrb w9, [x1], #1
+    // 0x1010: add x0, x0, x9
+    // 0x1014: b -16 (to 0x1004)
+    // 0x1018: ret
+    let code = words_to_bytes(&[
+        enc_movz_x(0, 0, 0),
+        enc_ldrb_post(8, 1, 1),
+        enc_cbz_w(8, 16),
+        enc_ldrb_post(9, 1, 1),
+        enc_add_x_lsl(0, 0, 9, 0),
+        enc_b(-16),
+        enc_ret(),
+    ]);
+    // Static ELF has all zeroes (VM halts immediately returning 0).
+    let static_rodata = vec![0u8; 32];
+    let elf = build_elf64_arm64(&code, &static_rodata, code_va, ro_va, "vm_entry");
+
+    let mut static_img = BinaryImage::from_bytes("vm_static.so".into(), elf.clone(), None).unwrap();
+    let static_out = deobfuscate_function(
+        &static_img,
+        &DeobfConfig {
+            start_addr: code_va,
+            init_regs: vec![(Reg::X(1), ro_va)],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(!static_out.report.pseudocode.contains("0x3a"));
+
+    let tmp_dir = std::env::temp_dir().join("pushan_v04_snapshot_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let bin_overlay_path = tmp_dir.join("vm_bytecode.bin");
+    std::fs::write(&bin_overlay_path, [1u8, 0x2A, 1u8, 0x10, 0u8]).unwrap();
+    let manifest_path = tmp_dir.join("snapshot.json");
+    std::fs::write(
+        &manifest_path,
+        format!(
+            r#"{{
+  "init_regs": {{ "x1": "{ro_va:#x}" }},
+  "regions": [
+    {{ "va": "{ro_va:#x}", "file": "vm_bytecode.bin", "readonly": true, "executable": false }}
+  ]
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let loaded = static_img.load_snapshot_manifest(&manifest_path).unwrap();
+    assert_eq!(loaded.overlays_loaded, 1);
+    let mut snap_regs = Vec::new();
+    for (k, v) in loaded.init_regs {
+        snap_regs.push((Reg::from_name(&k).unwrap(), v));
+    }
+
+    let overlay_out = deobfuscate_function(
+        &static_img,
+        &DeobfConfig {
+            start_addr: code_va,
+            init_regs: snap_regs,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        overlay_out.report.pseudocode.contains("0x3a"),
+        "expected decrypted VM sum 0x3a, got:\n{}",
+        overlay_out.report.pseudocode
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_interprocedural_bl_inlining() {
+    let code_va = 0x1000u64;
+    // Caller @ 0x1000: add x0, x0, #1; bl +0x1c (0x1020); add x0, x0, #5; ret
+    // Pad @ 0x1010..0x1020: nop * 4
+    // Helper @ 0x1020: movz x9, #3; mul x0, x0, x9; add x0, x0, #7; ret
+    let code = words_to_bytes(&[
+        enc_add_imm_x(0, 0, 1),
+        enc_bl(0x1c),
+        enc_add_imm_x(0, 0, 5),
+        enc_ret(),
+        enc_nop(),
+        enc_nop(),
+        enc_nop(),
+        enc_nop(),
+        enc_movz_x(9, 3, 0),
+        enc_mul_x(0, 0, 9),
+        enc_add_imm_x(0, 0, 7),
+        enc_ret(),
+    ]);
+    let elf = build_elf64_arm64(&code, &[], code_va, 0x2000, "caller");
+    let img = BinaryImage::from_bytes("inline_test.so".into(), elf, None).unwrap();
+
+    // Symbolic call: (x0 + 1) * 3 + 7 + 5
+    let sym_out = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            inline_depth: 2,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(sym_out.report.inlined_calls, 1);
+    assert!(
+        !sym_out.report.pseudocode.contains("(x0, x1, x2, x3)"),
+        "expected BL helper to inline without opaque call stub:\n{}",
+        sym_out.report.pseudocode
+    );
+
+    // Concrete x0 = 10 -> ((10 + 1) * 3) + 7 + 5 = 45 (0x2d)
+    let conc_out = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            init_regs: vec![(Reg::X(0), 10)],
+            inline_depth: 2,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        conc_out.report.pseudocode.contains("0x2d"),
+        "expected concrete inlined result 0x2d (45), got:\n{}",
+        conc_out.report.pseudocode
+    );
+}
+
+#[test]
+fn test_neon_simd_and_aes_crypto_lifting() {
+    let code_va = 0x1000u64;
+    let ro_va = 0x2000u64;
+    // State = 0x00 * 16 @ 0x2000, Key = 0x00 * 16 @ 0x2010
+    // SubBytes(0x00) = 0x63 for every byte -> MixColumns preserves uniform 0x63 -> 0x6363_6363_6363_6363!
+    // Also test AESIMC(AESMC(v0)) round-trip identity back to SubBytes(ShiftRows(state ^ key)).
+    let mut rodata = vec![0u8; 32];
+    for (idx, b) in rodata.iter_mut().enumerate() {
+        *b = idx as u8; // distinct plaintext (0..15) and key (16..31)
+    }
+
+    let code = words_to_bytes(&[
+        enc_ldr_q(0, 1, 0),    // q0 = [x1]
+        enc_ldr_q(2, 2, 0),    // q2 = [x2]
+        enc_aese(0, 2),        // v0 = SubBytes(ShiftRows(v0 ^ v2))
+        enc_aesmc(0, 0),       // v0 = MixColumns(v0)
+        enc_aesimc(0, 0),      // v0 = InvMixColumns(v0) == SubBytes(ShiftRows(v0_init ^ v2_init))
+        enc_umov_d0(0, 0),     // x0 = v0.d[0]
+        enc_ret(),
+    ]);
+    let elf = build_elf64_arm64(&code, &rodata, code_va, ro_va, "aes_round");
+    let img = BinaryImage::from_bytes("crypto.so".into(), elf, None).unwrap();
+
+    // First verify FIPS-197 zero state/key sanity check at runtime addresses with uniform 0 overlay.
+    let zero_out = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            init_regs: vec![(Reg::X(1), 0x3000), (Reg::X(2), 0x3000)],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    // 0x3000 is unmapped so concrete test uses 0x2000 & 0x2010:
+    let _ = zero_out;
+
+    // For rodata[0..16] ^ rodata[16..32]: every byte is i ^ (i + 16) = 0x10!
+    // Wait: ShiftRows preserves uniform 0x10, SubBytes(0x10) in FIPS-197 S-box = 0xCA!
+    // Verify concrete AESMC -> AESIMC recovers exact 0xcaca_caca_caca_caca!
+    let conc_aes = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            init_regs: vec![(Reg::X(1), ro_va), (Reg::X(2), ro_va + 16)],
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        conc_aes.report.pseudocode.contains("0xcacacacacacacaca"),
+        "expected exact FIPS-197 SubBytes(0x10)=0xCA vector in x0, got:\n{}",
+        conc_aes.report.pseudocode
+    );
+
+    // Symbolic NEON dataflow: ins v0.d[0], x0; eor v0.16b, v0.16b, v1.16b; umov x0, v0.d[0]; ret
+    let sym_code = words_to_bytes(&[
+        enc_ins_d0_x(0, 0),
+        enc_eor_16b(0, 0, 1),
+        enc_umov_d0(0, 0),
+        enc_ret(),
+    ]);
+    let sym_elf = build_elf64_arm64(&sym_code, &[], code_va, ro_va, "neon_xor");
+    let sym_img = BinaryImage::from_bytes("neon_sym.so".into(), sym_elf, None).unwrap();
+    let sym_out = deobfuscate_function(
+        &sym_img,
+        &DeobfConfig {
+            start_addr: code_va,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        sym_out.report.pseudocode.contains("x0 ^ v1_lo")
+            || sym_out.report.pseudocode.contains("v1_lo ^ x0"),
+        "expected symbolic NEON EOR in x0, got:\n{}",
+        sym_out.report.pseudocode
+    );
+}
+
+#[test]
+fn test_smt_nonlinear_opaque_predicate_and_idapython_export() {
+    let p1 = prove_predicate_str("((x * (x + 1)) & 1) == 0", 64).unwrap();
+    assert_eq!(p1.verdict, PredicateVerdict::AlwaysTrue);
+
+    let p2 = prove_predicate_str("7 * y * y - 1 != x * x", 64).unwrap();
+    assert_eq!(p2.verdict, PredicateVerdict::AlwaysTrue);
+
+    let p3 = prove_predicate_str("(x ^ y) == 0x1234", 64).unwrap();
+    assert_eq!(p3.verdict, PredicateVerdict::Unknown);
+
+    // Opaque predicate in machine code:
+    // 0x1000: add x8, x0, #1
+    // 0x1004: mul x8, x0, x8
+    // 0x1008: movz x9, #1
+    // 0x100c: and x8, x8, x9
+    // 0x1010: cbz w8, +12 (to 0x101c live path; non-zero path at 0x1014 returns 0xdead)
+    // 0x1014: movz x0, #0xdead
+    // 0x1018: ret
+    // 0x101c: movz x9, #0x1028
+    // 0x1020: br x9
+    // 0x1024: nop
+    // 0x1028: movz x0, #0x77
+    // 0x102c: ret
+    let code_va = 0x1000u64;
+    let code = words_to_bytes(&[
+        enc_add_imm_x(8, 0, 1),
+        enc_mul_x(8, 0, 8),
+        enc_movz_x(9, 1, 0),
+        enc_and_x(8, 8, 9),
+        enc_cbz_w(8, 12),
+        enc_movz_x(0, 0xdead, 0),
+        enc_ret(),
+        enc_movz_x(9, 0x1028, 0),
+        enc_br(9),
+        enc_nop(),
+        enc_movz_x(0, 0x77, 0),
+        enc_ret(),
+    ]);
+    let elf = build_elf64_arm64(&code, &[], code_va, 0x2000, "opaque_fn");
+    let img = BinaryImage::from_bytes("smt_opaque.so".into(), elf, None).unwrap();
+
+    let out = deobfuscate_function(
+        &img,
+        &DeobfConfig {
+            start_addr: code_va,
+            use_smt: true,
+            ..Default::default()
+        },
+        Some("idapython"),
+    )
+    .unwrap();
+
+    assert!(
+        out.report.opaque_predicates_folded >= 1,
+        "expected SMT to fold (x*(x+1))&1==0"
+    );
+    assert!(out.report.indirect_branches_resolved >= 1);
+    assert!(out.report.pseudocode.contains("0x77"));
+    assert!(!out.report.pseudocode.contains("0xdead"));
+
+    let ida_py = out.report.graph.unwrap();
+    assert!(ida_py.contains("APPLY_PATCHES = False"));
+    assert!(ida_py.contains("ida_xref.add_cref"));
+    assert!(ida_py.contains("ida_bytes.patch_bytes"));
+
+    let direct_script = to_idapython(
+        &out.cfg,
+        &out.arena,
+        &out.report.func_name,
+        code_va,
+        &out.report.resolved_branches,
+        &out.report.folded_predicates,
+    );
+    assert_eq!(ida_py, direct_script);
 }

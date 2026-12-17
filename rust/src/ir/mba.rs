@@ -345,6 +345,15 @@ pub fn simplify_expr(arena: &mut ExprArena, id: ExprId) -> ExprId {
             let sf = simplify_expr(arena, f);
             return arena.select(sc, st, sf);
         }
+        Expr::Intrinsic { op, args } => {
+            let op_name = op.clone();
+            let raw_args = args.clone();
+            let simp_args: Vec<ExprId> = raw_args
+                .into_iter()
+                .map(|a| simplify_expr(arena, a))
+                .collect();
+            return arena.intrinsic(op_name, simp_args);
+        }
         _ => {}
     }
 
@@ -406,9 +415,15 @@ fn tokenize_infix(s: &str) -> Result<Vec<Tok>, String> {
                 while i < bytes.len() && (bytes[i] as char).is_ascii_digit() {
                     i += 1;
                 }
-                let v: i64 = s[start..i]
-                    .parse()
-                    .map_err(|e| format!("invalid integer literal: {e}"))?;
+                let v: i64 = match s[start..i].parse::<i64>() {
+                    Ok(signed_v) => signed_v,
+                    Err(_) => {
+                        let unsigned_v: u64 = s[start..i]
+                            .parse()
+                            .map_err(|e| format!("invalid integer literal: {e}"))?;
+                        unsigned_v as i64
+                    }
+                };
                 out.push(Tok::Num(v));
             }
         } else if ch.is_ascii_alphabetic() || ch == '_' {
@@ -417,11 +432,23 @@ fn tokenize_infix(s: &str) -> Result<Vec<Tok>, String> {
                 i += 1;
             }
             out.push(Tok::Ident(s[start..i].to_string()));
-        } else if s[i..].starts_with("<<") || s[i..].starts_with(">>") || s[i..].starts_with("==") || s[i..].starts_with("!=") {
+        } else if s[i..].starts_with("<<")
+            || s[i..].starts_with(">>")
+            || s[i..].starts_with("==")
+            || s[i..].starts_with("!=")
+            || s[i..].starts_with("<=")
+            || s[i..].starts_with(">=")
+        {
             out.push(Tok::Op(s[i..i + 2].to_string()));
             i += 2;
-        } else if "+-*&|^~".contains(ch) {
+        } else if s[i..].starts_with("<u") || s[i..].starts_with("<s") {
+            out.push(Tok::Op(s[i..i + 2].to_string()));
+            i += 2;
+        } else if "+-*&|^~<>".contains(ch) {
             out.push(Tok::Op(ch.to_string()));
+            i += 1;
+        } else if ch == '!' && !s[i..].starts_with("!=") {
+            out.push(Tok::Op("!".to_string()));
             i += 1;
         } else {
             return Err(format!("unexpected character {ch:?} at byte {i}"));
@@ -460,7 +487,7 @@ impl InfixParser {
                     _ => return Err("expected ')'".to_string()),
                 }
             }
-            Some(Tok::Op(ref op)) if op == "~" => {
+            Some(Tok::Op(ref op)) if op == "~" || op == "!" => {
                 let rhs = self.parse_bp(15)?;
                 self.rec.add(BitVecLang::Not(rhs))
             }
@@ -477,7 +504,7 @@ impl InfixParser {
 
         while let Some(Tok::Op(op)) = self.peek().cloned() {
             let (l_bp, r_bp) = match op.as_str() {
-                "==" | "!=" => (1, 2),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "<u" | "<s" => (1, 2),
                 "|" => (3, 4),
                 "^" => (5, 6),
                 "&" => (7, 8),
@@ -502,6 +529,11 @@ impl InfixParser {
                 ">>" => BitVecLang::Lsr([lhs, rhs]),
                 "==" => BitVecLang::Eq([lhs, rhs]),
                 "!=" => BitVecLang::Ne([lhs, rhs]),
+                "<" | "<u" => BitVecLang::Ult([lhs, rhs]),
+                "<=" => BitVecLang::Ule([lhs, rhs]),
+                ">" => BitVecLang::Ult([rhs, lhs]),
+                ">=" => BitVecLang::Ule([rhs, lhs]),
+                "<s" => BitVecLang::Slt([lhs, rhs]),
                 _ => unreachable!(),
             };
             lhs = self.rec.add(node);
@@ -584,6 +616,26 @@ pub fn simplify_mba_str(input: &str) -> Result<MbaSimplifyResult, String> {
         ast_nodes_after: after,
         elapsed_us: t0.elapsed().as_micros(),
     })
+}
+
+pub fn parse_expr_str(arena: &mut ExprArena, input: &str) -> Result<ExprId, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty expression".to_string());
+    }
+    let toks = tokenize_infix(trimmed)?;
+    let mut parser = InfixParser {
+        toks,
+        pos: 0,
+        rec: RecExpr::default(),
+    };
+    let root = parser.parse_bp(0)?;
+    if parser.pos != parser.toks.len() {
+        return Err("unexpected trailing tokens in expression".to_string());
+    }
+    let leaves = HashMap::new();
+    let mut memo = HashMap::new();
+    Ok(from_recexpr(&parser.rec, root, arena, &leaves, &mut memo))
 }
 
 #[allow(dead_code)]

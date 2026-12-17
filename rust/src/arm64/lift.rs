@@ -1,4 +1,4 @@
-use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand, ShiftStyle, SizeCode};
+use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand, SIMDSizeCode, ShiftStyle, SizeCode};
 
 use crate::ir::{BinOp, ExprArena, ExprId, Reg, Stmt, UnOp};
 
@@ -196,6 +196,220 @@ fn write_dest(arena: &mut ExprArena, dest: &Operand, val: ExprId, stmts: &mut Ve
     }
 }
 
+fn is_simd_op(op: &Operand) -> bool {
+    matches!(
+        op,
+        Operand::SIMDRegister(..)
+            | Operand::SIMDRegisterElements(..)
+            | Operand::SIMDRegisterElementsLane(..)
+    )
+}
+
+fn simd_size_bytes(sz: SIMDSizeCode) -> u8 {
+    match sz {
+        SIMDSizeCode::B => 1,
+        SIMDSizeCode::H => 2,
+        SIMDSizeCode::S => 4,
+        SIMDSizeCode::D => 8,
+        SIMDSizeCode::Q => 16,
+    }
+}
+
+fn simd_reg_info(op: &Operand) -> Option<(u8, SIMDSizeCode, Option<(SIMDSizeCode, u8)>)> {
+    match *op {
+        Operand::SIMDRegister(vsz, r) => Some((r as u8, vsz, None)),
+        Operand::SIMDRegisterElements(vsz, r, esz) => Some((r as u8, vsz, Some((esz, 0)))),
+        Operand::SIMDRegisterElementsLane(vsz, r, esz, lane) => {
+            Some((r as u8, vsz, Some((esz, lane))))
+        }
+        _ => None,
+    }
+}
+
+fn read_simd_pair(arena: &mut ExprArena, op: &Operand) -> (ExprId, ExprId, SIMDSizeCode) {
+    let Some((r, vsz, _)) = simd_reg_info(op) else {
+        let u = arena.unknown(format!("simd_src:{op}"));
+        let z = arena.const_u64(0);
+        return (u, z, SIMDSizeCode::D);
+    };
+    let lo_raw = arena.reg(Reg::VLo(r));
+    let lo = match vsz {
+        SIMDSizeCode::B => arena.unop(UnOp::ZExt8, lo_raw),
+        SIMDSizeCode::H => arena.unop(UnOp::ZExt16, lo_raw),
+        SIMDSizeCode::S => arena.unop(UnOp::ZExt32, lo_raw),
+        _ => lo_raw,
+    };
+    let hi = if vsz == SIMDSizeCode::Q {
+        arena.reg(Reg::VHi(r))
+    } else {
+        arena.const_u64(0)
+    };
+    (lo, hi, vsz)
+}
+
+fn write_simd_pair(
+    arena: &mut ExprArena,
+    reg: u8,
+    vsz: SIMDSizeCode,
+    lo: ExprId,
+    hi: ExprId,
+    stmts: &mut Vec<Stmt>,
+) {
+    let masked_lo = match vsz {
+        SIMDSizeCode::B => arena.unop(UnOp::ZExt8, lo),
+        SIMDSizeCode::H => arena.unop(UnOp::ZExt16, lo),
+        SIMDSizeCode::S => arena.unop(UnOp::ZExt32, lo),
+        _ => lo,
+    };
+    let final_hi = if vsz == SIMDSizeCode::Q {
+        hi
+    } else {
+        arena.const_u64(0)
+    };
+    stmts.push(Stmt::AssignReg {
+        reg: Reg::VLo(reg),
+        val: masked_lo,
+        width: 64,
+    });
+    stmts.push(Stmt::AssignReg {
+        reg: Reg::VHi(reg),
+        val: final_hi,
+        width: 64,
+    });
+}
+
+fn read_simd_lane(
+    arena: &mut ExprArena,
+    reg: u8,
+    esz: SIMDSizeCode,
+    lane: u8,
+    signed: bool,
+) -> ExprId {
+    let elem_bytes = simd_size_bytes(esz).min(8);
+    let byte_off = lane.wrapping_mul(elem_bytes);
+    let half = if byte_off < 8 {
+        arena.reg(Reg::VLo(reg))
+    } else {
+        arena.reg(Reg::VHi(reg))
+    };
+    let bit_shift = u64::from((byte_off & 7) * 8);
+    let shifted = if bit_shift == 0 {
+        half
+    } else {
+        let sh = arena.const_u64(bit_shift);
+        arena.binop(BinOp::Lsr, half, sh)
+    };
+    match (elem_bytes, signed) {
+        (1, false) => arena.unop(UnOp::ZExt8, shifted),
+        (1, true) => arena.unop(UnOp::SExt8, shifted),
+        (2, false) => arena.unop(UnOp::ZExt16, shifted),
+        (2, true) => arena.unop(UnOp::SExt16, shifted),
+        (4, false) => arena.unop(UnOp::ZExt32, shifted),
+        (4, true) => arena.unop(UnOp::SExt32, shifted),
+        _ => shifted,
+    }
+}
+
+fn insert_simd_lane(
+    arena: &mut ExprArena,
+    reg: u8,
+    esz: SIMDSizeCode,
+    lane: u8,
+    val: ExprId,
+    stmts: &mut Vec<Stmt>,
+) {
+    let elem_bytes = simd_size_bytes(esz).min(8);
+    let byte_off = lane.wrapping_mul(elem_bytes);
+    let target_reg = if byte_off < 8 {
+        Reg::VLo(reg)
+    } else {
+        Reg::VHi(reg)
+    };
+    let bit_shift = u32::from((byte_off & 7) * 8);
+    let elem_mask = if elem_bytes >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (elem_bytes * 8)) - 1
+    };
+    let masked_val = if elem_bytes >= 8 {
+        val
+    } else {
+        let m = arena.const_u64(elem_mask);
+        arena.binop(BinOp::And, val, m)
+    };
+    let placed = if bit_shift == 0 {
+        masked_val
+    } else {
+        let sh = arena.const_u64(u64::from(bit_shift));
+        arena.binop(BinOp::Shl, masked_val, sh)
+    };
+    let new_half = if elem_bytes >= 8 {
+        placed
+    } else {
+        let cur = arena.reg(target_reg);
+        let clear = arena.const_u64(!(elem_mask.wrapping_shl(bit_shift)));
+        let cleared = arena.binop(BinOp::And, cur, clear);
+        arena.binop(BinOp::Or, cleared, placed)
+    };
+    stmts.push(Stmt::AssignReg {
+        reg: target_reg,
+        val: new_half,
+        width: 64,
+    });
+}
+
+fn replicate_elem_u64(val: u64, elem_bytes: u8) -> u64 {
+    match elem_bytes {
+        1 => {
+            let b = val & 0xFF;
+            let mut out = 0u64;
+            for i in 0..8 {
+                out |= b << (i * 8);
+            }
+            out
+        }
+        2 => {
+            let h = val & 0xFFFF;
+            h | (h << 16) | (h << 32) | (h << 48)
+        }
+        4 => {
+            let w = val & 0xFFFF_FFFF;
+            w | (w << 32)
+        }
+        _ => val,
+    }
+}
+
+fn eval_simd_imm_pattern(op: &Operand, elem_sz: SIMDSizeCode, invert: bool) -> u64 {
+    let raw_elem = match *op {
+        Operand::Imm64(v) => v,
+        Operand::ImmShift(imm, shift) => u64::from(imm).wrapping_shl(u32::from(shift)),
+        Operand::ImmShiftMSL(imm, shift) => {
+            let lo_ones = if shift == 0 { 0 } else { (1u64 << shift) - 1 };
+            (u64::from(imm) << shift) | lo_ones
+        }
+        Operand::ImmediateDouble(d) => match elem_sz {
+            SIMDSizeCode::S => u64::from((d as f32).to_bits()),
+            SIMDSizeCode::H => {
+                let bits = d.to_bits();
+                let sign = (bits >> 48) & 0x8000;
+                let exp = ((bits >> 52) & 0x7FF) as i32;
+                let frac = (bits >> 42) & 0x3FF;
+                if exp == 0 {
+                    sign
+                } else {
+                    let h_exp = ((exp - 1023 + 15).clamp(0, 31) as u64) << 10;
+                    sign | h_exp | frac
+                }
+            }
+            _ => d.to_bits(),
+        },
+        _ => 0,
+    };
+    let elem = if invert { !raw_elem } else { raw_elem };
+    replicate_elem_u64(elem, simd_size_bytes(elem_sz))
+}
+
 pub fn eval_cond_expr(arena: &mut ExprArena, cond_code: u8, flag_update: &FlagUpdate) -> ExprId {
     let base = cond_code & 0xE;
     let invert = (cond_code & 1) != 0;
@@ -346,38 +560,99 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
             }
         }
         Opcode::AND | Opcode::ANDS => {
-            let a = eval_operand(arena, &ops[1], pc, false);
-            let b = eval_operand(arena, &ops[2], pc, false);
-            let res = arena.binop(BinOp::And, a, b);
-            write_dest(arena, &ops[0], res, &mut stmts);
-            if inst.opcode == Opcode::ANDS {
-                let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
-                flag_update = Some(FlagUpdate::Tst { lhs: a, rhs: b, bits });
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                    let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[1]);
+                    let (b_lo, b_hi, _) = read_simd_pair(arena, &ops[2]);
+                    let r_lo = arena.binop(BinOp::And, a_lo, b_lo);
+                    let r_hi = arena.binop(BinOp::And, a_hi, b_hi);
+                    write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                }
+            } else {
+                let a = eval_operand(arena, &ops[1], pc, false);
+                let b = eval_operand(arena, &ops[2], pc, false);
+                let res = arena.binop(BinOp::And, a, b);
+                write_dest(arena, &ops[0], res, &mut stmts);
+                if inst.opcode == Opcode::ANDS {
+                    let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
+                    flag_update = Some(FlagUpdate::Tst { lhs: a, rhs: b, bits });
+                }
             }
         }
         Opcode::ORR => {
-            let a = eval_operand(arena, &ops[1], pc, false);
-            let b = eval_operand(arena, &ops[2], pc, false);
-            let res = arena.binop(BinOp::Or, a, b);
-            write_dest(arena, &ops[0], res, &mut stmts);
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, elem)) = simd_reg_info(&ops[0]) {
+                    if matches!(ops[2], Operand::Nothing) {
+                        let esz = elem.map_or(vsz, |(e, _)| e);
+                        let pat = eval_simd_imm_pattern(&ops[1], esz, false);
+                        let imm = arena.const_u64(pat);
+                        let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[0]);
+                        let r_lo = arena.binop(BinOp::Or, a_lo, imm);
+                        let r_hi = arena.binop(BinOp::Or, a_hi, imm);
+                        write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                    } else {
+                        let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[1]);
+                        let (b_lo, b_hi, _) = read_simd_pair(arena, &ops[2]);
+                        let r_lo = arena.binop(BinOp::Or, a_lo, b_lo);
+                        let r_hi = arena.binop(BinOp::Or, a_hi, b_hi);
+                        write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                    }
+                }
+            } else {
+                let a = eval_operand(arena, &ops[1], pc, false);
+                let b = eval_operand(arena, &ops[2], pc, false);
+                let res = arena.binop(BinOp::Or, a, b);
+                write_dest(arena, &ops[0], res, &mut stmts);
+            }
         }
         Opcode::ORN => {
-            let a = eval_operand(arena, &ops[1], pc, false);
-            let b = eval_operand(arena, &ops[2], pc, false);
-            let nb = arena.unop(UnOp::Not, b);
-            let res = arena.binop(BinOp::Or, a, nb);
-            write_dest(arena, &ops[0], res, &mut stmts);
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                    let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[1]);
+                    let (b_lo, b_hi, _) = read_simd_pair(arena, &ops[2]);
+                    let nb_lo = arena.unop(UnOp::Not, b_lo);
+                    let nb_hi = arena.unop(UnOp::Not, b_hi);
+                    let r_lo = arena.binop(BinOp::Or, a_lo, nb_lo);
+                    let r_hi = arena.binop(BinOp::Or, a_hi, nb_hi);
+                    write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                }
+            } else {
+                let a = eval_operand(arena, &ops[1], pc, false);
+                let b = eval_operand(arena, &ops[2], pc, false);
+                let nb = arena.unop(UnOp::Not, b);
+                let res = arena.binop(BinOp::Or, a, nb);
+                write_dest(arena, &ops[0], res, &mut stmts);
+            }
         }
         Opcode::NOT => {
-            let a = eval_operand(arena, &ops[1], pc, false);
-            let res = arena.unop(UnOp::Not, a);
-            write_dest(arena, &ops[0], res, &mut stmts);
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                    let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[1]);
+                    let r_lo = arena.unop(UnOp::Not, a_lo);
+                    let r_hi = arena.unop(UnOp::Not, a_hi);
+                    write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                }
+            } else {
+                let a = eval_operand(arena, &ops[1], pc, false);
+                let res = arena.unop(UnOp::Not, a);
+                write_dest(arena, &ops[0], res, &mut stmts);
+            }
         }
         Opcode::EOR => {
-            let a = eval_operand(arena, &ops[1], pc, false);
-            let b = eval_operand(arena, &ops[2], pc, false);
-            let res = arena.binop(BinOp::Xor, a, b);
-            write_dest(arena, &ops[0], res, &mut stmts);
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                    let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[1]);
+                    let (b_lo, b_hi, _) = read_simd_pair(arena, &ops[2]);
+                    let r_lo = arena.binop(BinOp::Xor, a_lo, b_lo);
+                    let r_hi = arena.binop(BinOp::Xor, a_hi, b_hi);
+                    write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                }
+            } else {
+                let a = eval_operand(arena, &ops[1], pc, false);
+                let b = eval_operand(arena, &ops[2], pc, false);
+                let res = arena.binop(BinOp::Xor, a, b);
+                write_dest(arena, &ops[0], res, &mut stmts);
+            }
         }
         Opcode::EON => {
             let a = eval_operand(arena, &ops[1], pc, false);
@@ -387,14 +662,236 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
             write_dest(arena, &ops[0], res, &mut stmts);
         }
         Opcode::BIC | Opcode::BICS => {
-            let a = eval_operand(arena, &ops[1], pc, false);
-            let b = eval_operand(arena, &ops[2], pc, false);
-            let nb = arena.unop(UnOp::Not, b);
-            let res = arena.binop(BinOp::And, a, nb);
-            write_dest(arena, &ops[0], res, &mut stmts);
-            if inst.opcode == Opcode::BICS {
-                let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
-                flag_update = Some(FlagUpdate::Tst { lhs: a, rhs: nb, bits });
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, elem)) = simd_reg_info(&ops[0]) {
+                    if matches!(ops[2], Operand::Nothing) {
+                        let esz = elem.map_or(vsz, |(e, _)| e);
+                        let pat = eval_simd_imm_pattern(&ops[1], esz, true);
+                        let imm = arena.const_u64(pat);
+                        let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[0]);
+                        let r_lo = arena.binop(BinOp::And, a_lo, imm);
+                        let r_hi = arena.binop(BinOp::And, a_hi, imm);
+                        write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                    } else {
+                        let (a_lo, a_hi, _) = read_simd_pair(arena, &ops[1]);
+                        let (b_lo, b_hi, _) = read_simd_pair(arena, &ops[2]);
+                        let nb_lo = arena.unop(UnOp::Not, b_lo);
+                        let nb_hi = arena.unop(UnOp::Not, b_hi);
+                        let r_lo = arena.binop(BinOp::And, a_lo, nb_lo);
+                        let r_hi = arena.binop(BinOp::And, a_hi, nb_hi);
+                        write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+                    }
+                }
+            } else {
+                let a = eval_operand(arena, &ops[1], pc, false);
+                let b = eval_operand(arena, &ops[2], pc, false);
+                let nb = arena.unop(UnOp::Not, b);
+                let res = arena.binop(BinOp::And, a, nb);
+                write_dest(arena, &ops[0], res, &mut stmts);
+                if inst.opcode == Opcode::BICS {
+                    let bits = if dest_size(&ops[0]) == SizeCode::W { 32 } else { 64 };
+                    flag_update = Some(FlagUpdate::Tst { lhs: a, rhs: nb, bits });
+                }
+            }
+        }
+        Opcode::BSL | Opcode::BIT | Opcode::BIF => {
+            if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                let (d_lo, d_hi, _) = read_simd_pair(arena, &ops[0]);
+                let (n_lo, n_hi, _) = read_simd_pair(arena, &ops[1]);
+                let (m_lo, m_hi, _) = read_simd_pair(arena, &ops[2]);
+                let (sel_lo, sel_hi, t_lo, t_hi, f_lo, f_hi) = match inst.opcode {
+                    Opcode::BSL => (d_lo, d_hi, n_lo, n_hi, m_lo, m_hi),
+                    Opcode::BIT => (m_lo, m_hi, n_lo, n_hi, d_lo, d_hi),
+                    _ => (m_lo, m_hi, d_lo, d_hi, n_lo, n_hi),
+                };
+                let nsel_lo = arena.unop(UnOp::Not, sel_lo);
+                let nsel_hi = arena.unop(UnOp::Not, sel_hi);
+                let a_lo = arena.binop(BinOp::And, sel_lo, t_lo);
+                let b_lo = arena.binop(BinOp::And, nsel_lo, f_lo);
+                let r_lo = arena.binop(BinOp::Or, a_lo, b_lo);
+                let a_hi = arena.binop(BinOp::And, sel_hi, t_hi);
+                let b_hi = arena.binop(BinOp::And, nsel_hi, f_hi);
+                let r_hi = arena.binop(BinOp::Or, a_hi, b_hi);
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::MOVI | Opcode::MVNI => {
+            if let Some((rd, vsz, elem)) = simd_reg_info(&ops[0]) {
+                let esz = elem.map_or(vsz, |(e, _)| e);
+                let pat = eval_simd_imm_pattern(&ops[1], esz, inst.opcode == Opcode::MVNI);
+                let c = arena.const_u64(pat);
+                write_simd_pair(arena, rd, vsz, c, c, &mut stmts);
+            }
+        }
+        Opcode::FMOV => {
+            match (ops[0], ops[1]) {
+                (Operand::Register(..), Operand::SIMDRegister(..)) => {
+                    let (src_lo, _, _) = read_simd_pair(arena, &ops[1]);
+                    write_dest(arena, &ops[0], src_lo, &mut stmts);
+                }
+                (Operand::Register(..), Operand::SIMDRegisterElementsLane(_, vr, _, lane)) => {
+                    let val = if lane == 1 {
+                        arena.reg(Reg::VHi(vr as u8))
+                    } else {
+                        arena.reg(Reg::VLo(vr as u8))
+                    };
+                    write_dest(arena, &ops[0], val, &mut stmts);
+                }
+                (Operand::SIMDRegister(vsz, vd), Operand::Register(..)) => {
+                    let src = eval_operand(arena, &ops[1], pc, false);
+                    let zero = arena.const_u64(0);
+                    write_simd_pair(arena, vd as u8, vsz, src, zero, &mut stmts);
+                }
+                (Operand::SIMDRegisterElementsLane(_, vd, _, lane), Operand::Register(..)) => {
+                    let src = eval_operand(arena, &ops[1], pc, false);
+                    let target = if lane == 1 { Reg::VHi(vd as u8) } else { Reg::VLo(vd as u8) };
+                    stmts.push(Stmt::AssignReg { reg: target, val: src, width: 64 });
+                }
+                (Operand::SIMDRegister(vsz, vd), Operand::SIMDRegister(..)) => {
+                    let (lo, _, _) = read_simd_pair(arena, &ops[1]);
+                    let zero = arena.const_u64(0);
+                    write_simd_pair(arena, vd as u8, vsz, lo, zero, &mut stmts);
+                }
+                (dest, Operand::ImmediateDouble(_)) if is_simd_op(&dest) => {
+                    if let Some((rd, vsz, elem)) = simd_reg_info(&dest) {
+                        let esz = elem.map_or(vsz, |(e, _)| e);
+                        let pat = eval_simd_imm_pattern(&ops[1], esz, false);
+                        let c = arena.const_u64(pat);
+                        write_simd_pair(arena, rd, vsz, c, c, &mut stmts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Opcode::UMOV | Opcode::SMOV => {
+            if let Operand::SIMDRegisterElementsLane(_, rn, esz, lane) = ops[1] {
+                let signed = inst.opcode == Opcode::SMOV;
+                let val = read_simd_lane(arena, rn as u8, esz, lane, signed);
+                write_dest(arena, &ops[0], val, &mut stmts);
+            }
+        }
+        Opcode::INS => {
+            if let Operand::SIMDRegisterElementsLane(_, rd, esz, lane) = ops[0] {
+                let val = match ops[1] {
+                    Operand::Register(..) => eval_operand(arena, &ops[1], pc, false),
+                    Operand::SIMDRegisterElementsLane(_, rn, esz2, lane2) => {
+                        read_simd_lane(arena, rn as u8, esz2, lane2, false)
+                    }
+                    _ => arena.unknown(format!("ins_src:{inst}")),
+                };
+                insert_simd_lane(arena, rd as u8, esz, lane, val, &mut stmts);
+            }
+        }
+        Opcode::DUP => {
+            if let Some((rd, vsz, elem)) = simd_reg_info(&ops[0]) {
+                let esz = elem.map_or(vsz, |(e, _)| e);
+                let elem_bytes = simd_size_bytes(esz).min(8);
+                let src = match ops[1] {
+                    Operand::Register(..) => eval_operand(arena, &ops[1], pc, false),
+                    Operand::SIMDRegisterElementsLane(_, rn, esz2, lane) => {
+                        read_simd_lane(arena, rn as u8, esz2, lane, false)
+                    }
+                    _ => arena.unknown(format!("dup_src:{inst}")),
+                };
+                let lo = match elem_bytes {
+                    1 => {
+                        let b = arena.unop(UnOp::ZExt8, src);
+                        let mul = arena.const_u64(0x0101_0101_0101_0101);
+                        arena.binop(BinOp::Mul, b, mul)
+                    }
+                    2 => {
+                        let h = arena.unop(UnOp::ZExt16, src);
+                        let mul = arena.const_u64(0x0001_0001_0001_0001);
+                        arena.binop(BinOp::Mul, h, mul)
+                    }
+                    4 => {
+                        let w = arena.unop(UnOp::ZExt32, src);
+                        let mul = arena.const_u64(0x0000_0001_0000_0001);
+                        arena.binop(BinOp::Mul, w, mul)
+                    }
+                    _ => src,
+                };
+                write_simd_pair(arena, rd, vsz, lo, lo, &mut stmts);
+            }
+        }
+        Opcode::AESE | Opcode::AESD => {
+            if let (Some((rd, vsz, _)), Some(_)) = (simd_reg_info(&ops[0]), simd_reg_info(&ops[1])) {
+                let (d_lo, d_hi, _) = read_simd_pair(arena, &ops[0]);
+                let (n_lo, n_hi, _) = read_simd_pair(arena, &ops[1]);
+                let (lo_name, hi_name) = if inst.opcode == Opcode::AESE {
+                    ("aese_lo", "aese_hi")
+                } else {
+                    ("aesd_lo", "aesd_hi")
+                };
+                let r_lo = arena.intrinsic(lo_name, vec![d_lo, d_hi, n_lo, n_hi]);
+                let r_hi = arena.intrinsic(hi_name, vec![d_lo, d_hi, n_lo, n_hi]);
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::AESMC | Opcode::AESIMC => {
+            if let (Some((rd, vsz, _)), Some(_)) = (simd_reg_info(&ops[0]), simd_reg_info(&ops[1])) {
+                let (n_lo, n_hi, _) = read_simd_pair(arena, &ops[1]);
+                let (lo_name, hi_name) = if inst.opcode == Opcode::AESMC {
+                    ("aesmc_lo", "aesmc_hi")
+                } else {
+                    ("aesimc_lo", "aesimc_hi")
+                };
+                let r_lo = arena.intrinsic(lo_name, vec![n_lo, n_hi]);
+                let r_hi = arena.intrinsic(hi_name, vec![n_lo, n_hi]);
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::PMULL | Opcode::PMULL2 => {
+            if let (Some((rd, vsz, _)), Some((rn, _, _)), Some((rm, _, _))) = (
+                simd_reg_info(&ops[0]),
+                simd_reg_info(&ops[1]),
+                simd_reg_info(&ops[2]),
+            ) {
+                let (a, b) = if inst.opcode == Opcode::PMULL2 {
+                    (arena.reg(Reg::VHi(rn)), arena.reg(Reg::VHi(rm)))
+                } else {
+                    (arena.reg(Reg::VLo(rn)), arena.reg(Reg::VLo(rm)))
+                };
+                let r_lo = arena.intrinsic("pmull_lo", vec![a, b]);
+                let r_hi = arena.intrinsic("pmull_hi", vec![a, b]);
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::SHA256H | Opcode::SHA256H2 | Opcode::SHA256SU1 | Opcode::SHA1C | Opcode::SHA1P | Opcode::SHA1M | Opcode::SHA1SU0 => {
+            if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                let (d_lo, d_hi, _) = read_simd_pair(arena, &ops[0]);
+                let (n_lo, n_hi, _) = read_simd_pair(arena, &ops[1]);
+                let (m_lo, m_hi, _) = read_simd_pair(arena, &ops[2]);
+                let base = match inst.opcode {
+                    Opcode::SHA256H => "sha256h",
+                    Opcode::SHA256H2 => "sha256h2",
+                    Opcode::SHA256SU1 => "sha256su1",
+                    Opcode::SHA1C => "sha1c",
+                    Opcode::SHA1P => "sha1p",
+                    Opcode::SHA1M => "sha1m",
+                    _ => "sha1su0",
+                };
+                let r_lo = arena.intrinsic(format!("{base}_lo"), vec![d_lo, d_hi, n_lo, n_hi, m_lo, m_hi]);
+                let r_hi = arena.intrinsic(format!("{base}_hi"), vec![d_lo, d_hi, n_lo, n_hi, m_lo, m_hi]);
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
+            }
+        }
+        Opcode::SHA256SU0 | Opcode::SHA1SU1 | Opcode::SHA1H => {
+            if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                let (d_lo, d_hi, _) = read_simd_pair(arena, &ops[0]);
+                let (n_lo, n_hi, _) = read_simd_pair(arena, &ops[1]);
+                let base = match inst.opcode {
+                    Opcode::SHA256SU0 => "sha256su0",
+                    Opcode::SHA1SU1 => "sha1su1",
+                    _ => "sha1h",
+                };
+                let r_lo = arena.intrinsic(format!("{base}_lo"), vec![d_lo, d_hi, n_lo, n_hi]);
+                let r_hi = if inst.opcode == Opcode::SHA1H {
+                    arena.const_u64(0)
+                } else {
+                    arena.intrinsic(format!("{base}_hi"), vec![d_lo, d_hi, n_lo, n_hi])
+                };
+                write_simd_pair(arena, rd, vsz, r_lo, r_hi, &mut stmts);
             }
         }
         Opcode::MADD => {
@@ -534,65 +1031,146 @@ pub fn lift_instruction(pc: u64, inst: &Instruction, arena: &mut ExprArena) -> L
 
         Opcode::LDR | Opcode::LDUR | Opcode::LDRB | Opcode::LDURB | Opcode::LDRH | Opcode::LDURH | Opcode::LDRSW | Opcode::LDURSW | Opcode::LDRSB | Opcode::LDURSB | Opcode::LDRSH | Opcode::LDURSH => {
             let (addr, post_wb) = resolve_mem_addr(arena, &ops[1], pc, &mut stmts);
-            let (bytes, signed) = match inst.opcode {
-                Opcode::LDRB | Opcode::LDURB => (1, false),
-                Opcode::LDRSB | Opcode::LDURSB => (1, true),
-                Opcode::LDRH | Opcode::LDURH => (2, false),
-                Opcode::LDRSH | Opcode::LDURSH => (2, true),
-                Opcode::LDRSW | Opcode::LDURSW => (4, true),
-                _ => (if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 }, false),
-            };
-            let loaded = arena.load(addr, bytes, signed);
-            write_dest(arena, &ops[0], loaded, &mut stmts);
+            if is_simd_op(&ops[0]) {
+                if let Some((rd, vsz, _)) = simd_reg_info(&ops[0]) {
+                    if vsz == SIMDSizeCode::Q {
+                        let lo = arena.load(addr, 8, false);
+                        let off8 = arena.const_u64(8);
+                        let addr_hi = arena.binop(BinOp::Add, addr, off8);
+                        let hi = arena.load(addr_hi, 8, false);
+                        write_simd_pair(arena, rd, vsz, lo, hi, &mut stmts);
+                    } else {
+                        let bytes = simd_size_bytes(vsz).min(8);
+                        let lo = arena.load(addr, bytes, false);
+                        let zero = arena.const_u64(0);
+                        write_simd_pair(arena, rd, vsz, lo, zero, &mut stmts);
+                    }
+                }
+            } else {
+                let (bytes, signed) = match inst.opcode {
+                    Opcode::LDRB | Opcode::LDURB => (1, false),
+                    Opcode::LDRSB | Opcode::LDURSB => (1, true),
+                    Opcode::LDRH | Opcode::LDURH => (2, false),
+                    Opcode::LDRSH | Opcode::LDURSH => (2, true),
+                    Opcode::LDRSW | Opcode::LDURSW => (4, true),
+                    _ => (if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 }, false),
+                };
+                let loaded = arena.load(addr, bytes, signed);
+                write_dest(arena, &ops[0], loaded, &mut stmts);
+            }
             if let Some(wb) = post_wb {
                 stmts.push(wb);
             }
         }
         Opcode::LDP | Opcode::LDPSW => {
             let (base_addr, post_wb) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
-            let signed = inst.opcode == Opcode::LDPSW;
-            let elem_bytes: u8 = if dest_size(&ops[0]) == SizeCode::W || signed { 4 } else { 8 };
-            let off_expr = arena.const_u64(u64::from(elem_bytes));
-            let addr2 = arena.binop(BinOp::Add, base_addr, off_expr);
-            let l1 = arena.load(base_addr, elem_bytes, signed);
-            let l2 = arena.load(addr2, elem_bytes, signed);
-            write_dest(arena, &ops[0], l1, &mut stmts);
-            write_dest(arena, &ops[1], l2, &mut stmts);
+            if is_simd_op(&ops[0]) {
+                if let (Some((rt1, vsz, _)), Some((rt2, _, _))) = (simd_reg_info(&ops[0]), simd_reg_info(&ops[1])) {
+                    if vsz == SIMDSizeCode::Q {
+                        let o8 = arena.const_u64(8);
+                        let o16 = arena.const_u64(16);
+                        let o24 = arena.const_u64(24);
+                        let a1 = arena.binop(BinOp::Add, base_addr, o8);
+                        let a2 = arena.binop(BinOp::Add, base_addr, o16);
+                        let a3 = arena.binop(BinOp::Add, base_addr, o24);
+                        let l1_lo = arena.load(base_addr, 8, false);
+                        let l1_hi = arena.load(a1, 8, false);
+                        let l2_lo = arena.load(a2, 8, false);
+                        let l2_hi = arena.load(a3, 8, false);
+                        write_simd_pair(arena, rt1, vsz, l1_lo, l1_hi, &mut stmts);
+                        write_simd_pair(arena, rt2, vsz, l2_lo, l2_hi, &mut stmts);
+                    } else {
+                        let elem_bytes = simd_size_bytes(vsz).min(8);
+                        let off = arena.const_u64(u64::from(elem_bytes));
+                        let addr2 = arena.binop(BinOp::Add, base_addr, off);
+                        let l1 = arena.load(base_addr, elem_bytes, false);
+                        let l2 = arena.load(addr2, elem_bytes, false);
+                        let zero = arena.const_u64(0);
+                        write_simd_pair(arena, rt1, vsz, l1, zero, &mut stmts);
+                        write_simd_pair(arena, rt2, vsz, l2, zero, &mut stmts);
+                    }
+                }
+            } else {
+                let signed = inst.opcode == Opcode::LDPSW;
+                let elem_bytes: u8 = if dest_size(&ops[0]) == SizeCode::W || signed { 4 } else { 8 };
+                let off_expr = arena.const_u64(u64::from(elem_bytes));
+                let addr2 = arena.binop(BinOp::Add, base_addr, off_expr);
+                let l1 = arena.load(base_addr, elem_bytes, signed);
+                let l2 = arena.load(addr2, elem_bytes, signed);
+                write_dest(arena, &ops[0], l1, &mut stmts);
+                write_dest(arena, &ops[1], l2, &mut stmts);
+            }
             if let Some(wb) = post_wb {
                 stmts.push(wb);
             }
         }
         Opcode::STR | Opcode::STUR | Opcode::STRB | Opcode::STURB | Opcode::STRH | Opcode::STURH | Opcode::STRW => {
-            let val = eval_operand(arena, &ops[0], pc, false);
             let (addr, post_wb) = resolve_mem_addr(arena, &ops[1], pc, &mut stmts);
-            let bytes = match inst.opcode {
-                Opcode::STRB | Opcode::STURB => 1,
-                Opcode::STRH | Opcode::STURH => 2,
-                Opcode::STRW => 4,
-                _ => if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 },
-            };
-            stmts.push(Stmt::Store { addr, val, bytes });
+            if is_simd_op(&ops[0]) {
+                let (lo, hi, vsz) = read_simd_pair(arena, &ops[0]);
+                if vsz == SIMDSizeCode::Q {
+                    let o8 = arena.const_u64(8);
+                    let addr_hi = arena.binop(BinOp::Add, addr, o8);
+                    stmts.push(Stmt::Store { addr, val: lo, bytes: 8 });
+                    stmts.push(Stmt::Store { addr: addr_hi, val: hi, bytes: 8 });
+                } else {
+                    let bytes = simd_size_bytes(vsz).min(8);
+                    stmts.push(Stmt::Store { addr, val: lo, bytes });
+                }
+            } else {
+                let val = eval_operand(arena, &ops[0], pc, false);
+                let bytes = match inst.opcode {
+                    Opcode::STRB | Opcode::STURB => 1,
+                    Opcode::STRH | Opcode::STURH => 2,
+                    Opcode::STRW => 4,
+                    _ => if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 },
+                };
+                stmts.push(Stmt::Store { addr, val, bytes });
+            }
             if let Some(wb) = post_wb {
                 stmts.push(wb);
             }
         }
         Opcode::STP => {
-            let v1 = eval_operand(arena, &ops[0], pc, false);
-            let v2 = eval_operand(arena, &ops[1], pc, false);
             let (base_addr, post_wb) = resolve_mem_addr(arena, &ops[2], pc, &mut stmts);
-            let elem_bytes: u8 = if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 };
-            let off_expr = arena.const_u64(u64::from(elem_bytes));
-            let addr2 = arena.binop(BinOp::Add, base_addr, off_expr);
-            stmts.push(Stmt::Store {
-                addr: base_addr,
-                val: v1,
-                bytes: elem_bytes,
-            });
-            stmts.push(Stmt::Store {
-                addr: addr2,
-                val: v2,
-                bytes: elem_bytes,
-            });
+            if is_simd_op(&ops[0]) {
+                let (v1_lo, v1_hi, vsz) = read_simd_pair(arena, &ops[0]);
+                let (v2_lo, v2_hi, _) = read_simd_pair(arena, &ops[1]);
+                if vsz == SIMDSizeCode::Q {
+                    let o8 = arena.const_u64(8);
+                    let o16 = arena.const_u64(16);
+                    let o24 = arena.const_u64(24);
+                    let a1 = arena.binop(BinOp::Add, base_addr, o8);
+                    let a2 = arena.binop(BinOp::Add, base_addr, o16);
+                    let a3 = arena.binop(BinOp::Add, base_addr, o24);
+                    stmts.push(Stmt::Store { addr: base_addr, val: v1_lo, bytes: 8 });
+                    stmts.push(Stmt::Store { addr: a1, val: v1_hi, bytes: 8 });
+                    stmts.push(Stmt::Store { addr: a2, val: v2_lo, bytes: 8 });
+                    stmts.push(Stmt::Store { addr: a3, val: v2_hi, bytes: 8 });
+                } else {
+                    let elem_bytes = simd_size_bytes(vsz).min(8);
+                    let off = arena.const_u64(u64::from(elem_bytes));
+                    let addr2 = arena.binop(BinOp::Add, base_addr, off);
+                    stmts.push(Stmt::Store { addr: base_addr, val: v1_lo, bytes: elem_bytes });
+                    stmts.push(Stmt::Store { addr: addr2, val: v2_lo, bytes: elem_bytes });
+                }
+            } else {
+                let v1 = eval_operand(arena, &ops[0], pc, false);
+                let v2 = eval_operand(arena, &ops[1], pc, false);
+                let elem_bytes: u8 = if dest_size(&ops[0]) == SizeCode::W { 4 } else { 8 };
+                let off_expr = arena.const_u64(u64::from(elem_bytes));
+                let addr2 = arena.binop(BinOp::Add, base_addr, off_expr);
+                stmts.push(Stmt::Store {
+                    addr: base_addr,
+                    val: v1,
+                    bytes: elem_bytes,
+                });
+                stmts.push(Stmt::Store {
+                    addr: addr2,
+                    val: v2,
+                    bytes: elem_bytes,
+                });
+            }
             if let Some(wb) = post_wb {
                 stmts.push(wb);
             }

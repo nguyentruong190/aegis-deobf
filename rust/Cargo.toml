@@ -1,11 +1,12 @@
 [package]
 name = "pushan-arm64"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "BSD-2-Clause"
 description = "Trace-free ARM64 deobfuscation, MBA e-graph simplification, and VM/CFF recovery engine for Android ELF .so and iOS Mach-O binaries"
 
 [dependencies]
+batsat = "0.6"
 clap = { version = "4", features = ["derive"] }
 egg = "0.11"
 flate2 = "1.1"

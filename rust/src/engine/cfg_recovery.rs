@@ -5,13 +5,14 @@ use serde::Serialize;
 
 use crate::arm64::decode::decode_at;
 use crate::arm64::lift::{eval_cond_expr, lift_instruction, BranchKind};
-use crate::ir::export::{to_dot, to_mermaid, to_pseudocode};
+use crate::ir::export::{to_dot, to_idapython, to_mermaid, to_pseudocode};
 use crate::ir::mba::simplify_expr;
 use crate::ir::passes::{optimize_cfg, OptStats};
+use crate::ir::smt::{prove_predicate, PredicateVerdict};
 use crate::ir::{BasicBlock, BinOp, CfgGraph, Expr, ExprArena, ExprId, Reg, Stmt, Terminator};
 use crate::loader::BinaryImage;
 
-use super::state::{is_internal_stack, AbstractState};
+use super::state::{is_internal_stack, AbstractState, CallFrame};
 
 #[derive(Debug, Clone)]
 pub struct DeobfConfig {
@@ -23,6 +24,9 @@ pub struct DeobfConfig {
     pub max_unroll: usize,
     pub max_blocks: usize,
     pub simplify_mba: bool,
+    pub inline_depth: usize,
+    pub max_inline_insns: usize,
+    pub use_smt: bool,
     pub func_name: Option<String>,
 }
 
@@ -37,9 +41,27 @@ impl Default for DeobfConfig {
             max_unroll: 64,
             max_blocks: 512,
             simplify_mba: true,
+            inline_depth: 2,
+            max_inline_insns: 64,
+            use_smt: true,
             func_name: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedBranch {
+    pub ins_addr: String,
+    pub targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FoldedPredicate {
+    pub ins_addr: String,
+    pub always_taken: bool,
+    pub target_taken: String,
+    pub tier: String,
+    pub predicate: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +75,9 @@ pub struct DeobfReport {
     pub indirect_branches_resolved: usize,
     pub indirect_branches_unresolved: usize,
     pub opaque_predicates_folded: usize,
+    pub inlined_calls: usize,
+    pub resolved_branches: Vec<ResolvedBranch>,
+    pub folded_predicates: Vec<FoldedPredicate>,
     pub optimization: OptStats,
     pub elapsed_ms: u128,
     pub pseudocode: String,
@@ -96,6 +121,38 @@ fn apply_branch_constraint(state: &mut AbstractState, arena: &mut ExprArena, con
     }
 }
 
+fn can_inline_call(
+    image: &BinaryImage,
+    target_va: u64,
+    state: &AbstractState,
+    cfg_opts: &DeobfConfig,
+) -> bool {
+    if cfg_opts.inline_depth == 0 || state.call_stack.len() >= cfg_opts.inline_depth {
+        return false;
+    }
+    if state.call_stack.iter().any(|f| f.callee_addr == target_va) {
+        return false;
+    }
+    if !image.is_executable(target_va) || image.read_u32(target_va).is_none() {
+        return false;
+    }
+    if image
+        .symbols
+        .iter()
+        .any(|s| s.vaddr == target_va && s.is_import)
+    {
+        return false;
+    }
+    if image.sections.iter().any(|sec| {
+        (sec.name == ".plt" || sec.name.contains("stubs"))
+            && target_va >= sec.vaddr
+            && target_va < sec.vaddr.saturating_add(sec.size)
+    }) {
+        return false;
+    }
+    true
+}
+
 pub fn deobfuscate_function(
     image: &BinaryImage,
     cfg_opts: &DeobfConfig,
@@ -135,6 +192,9 @@ pub fn deobfuscate_function(
     let mut br_resolved = 0usize;
     let mut br_unresolved = 0usize;
     let mut opaque_folded = 0usize;
+    let mut inlined_calls = 0usize;
+    let mut resolved_branches: Vec<ResolvedBranch> = Vec::new();
+    let mut folded_predicates: Vec<FoldedPredicate> = Vec::new();
 
     let resolve_or_enqueue = |target_pc: u64,
                                   state: AbstractState,
@@ -212,6 +272,27 @@ pub fn deobfuscate_function(
             block.ins_addrs.push(pc);
             total_steps += 1;
             block_steps += 1;
+            if let Some(top) = state.call_stack.last_mut() {
+                top.insns_executed += 1;
+                if top.insns_executed > cfg_opts.max_inline_insns {
+                    let frame = state.call_stack.pop().unwrap();
+                    let sym = image.symbol_at(frame.callee_addr).map(str::to_string);
+                    let tgt_const = arena.const_u64(frame.callee_addr);
+                    block.stmts.push(Stmt::Comment(format!(
+                        "inline budget reached ({}) for {:#x}, resuming @ {:#x}",
+                        cfg_opts.max_inline_insns, frame.callee_addr, frame.ret_addr
+                    )));
+                    block.stmts.push(Stmt::Call {
+                        target: tgt_const,
+                        symbol: sym,
+                        ins_addr: pc,
+                    });
+                    let ret_val = arena.unknown(format!("inline_limit_ret_{:#x}", frame.callee_addr));
+                    state.set_reg(Reg::X(0), ret_val);
+                    pc = frame.ret_addr;
+                    continue;
+                }
+            }
 
             let lifted = lift_instruction(pc, &inst, &mut arena);
             for stmt in &lifted.stmts {
@@ -287,9 +368,32 @@ pub fn deobfuscate_function(
                     } else {
                         cond_raw
                     };
-                    if let Expr::Const(c) = arena.get(cond_simp) {
+                    let folded_decision = if let Expr::Const(c) = arena.get(cond_simp) {
+                        Some((*c != 0, "const_fold".to_string(), arena.format_expr(cond_simp)))
+                    } else if cfg_opts.use_smt {
+                        let res = prove_predicate(&arena, cond_simp);
+                        match res.verdict {
+                            PredicateVerdict::AlwaysTrue => {
+                                Some((true, format!("smt:{}", res.tier), res.predicate))
+                            }
+                            PredicateVerdict::AlwaysFalse => {
+                                Some((false, format!("smt:{}", res.tier), res.predicate))
+                            }
+                            PredicateVerdict::Unknown => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((always_taken, tier, pred)) = folded_decision {
                         opaque_folded += 1;
-                        let next_pc = if *c != 0 { target } else { pc.wrapping_add(4) };
+                        let next_pc = if always_taken { target } else { pc.wrapping_add(4) };
+                        folded_predicates.push(FoldedPredicate {
+                            ins_addr: format!("{pc:#x}"),
+                            always_taken,
+                            target_taken: format!("{next_pc:#x}"),
+                            tier,
+                            predicate: pred,
+                        });
                         let h = state.ctx_hash(&arena, cfg_opts.vpc_reg);
                         if let Some(&existing) = visited.get(&(next_pc, h)) {
                             block.term = Terminator::Jump(existing);
@@ -332,9 +436,32 @@ pub fn deobfuscate_function(
                 }
                 BranchKind::ExprCond { cond_expr, target } => {
                     let eval_cond = state.eval_expr(cond_expr, &mut arena, image, cfg_opts.simplify_mba);
-                    if let Expr::Const(c) = arena.get(eval_cond) {
+                    let folded_decision = if let Expr::Const(c) = arena.get(eval_cond) {
+                        Some((*c != 0, "const_fold".to_string(), arena.format_expr(eval_cond)))
+                    } else if cfg_opts.use_smt {
+                        let res = prove_predicate(&arena, eval_cond);
+                        match res.verdict {
+                            PredicateVerdict::AlwaysTrue => {
+                                Some((true, format!("smt:{}", res.tier), res.predicate))
+                            }
+                            PredicateVerdict::AlwaysFalse => {
+                                Some((false, format!("smt:{}", res.tier), res.predicate))
+                            }
+                            PredicateVerdict::Unknown => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((always_taken, tier, pred)) = folded_decision {
                         opaque_folded += 1;
-                        let next_pc = if *c != 0 { target } else { pc.wrapping_add(4) };
+                        let next_pc = if always_taken { target } else { pc.wrapping_add(4) };
+                        folded_predicates.push(FoldedPredicate {
+                            ins_addr: format!("{pc:#x}"),
+                            always_taken,
+                            target_taken: format!("{next_pc:#x}"),
+                            tier,
+                            predicate: pred,
+                        });
                         let h = state.ctx_hash(&arena, cfg_opts.vpc_reg);
                         if let Some(&existing) = visited.get(&(next_pc, h)) {
                             block.term = Terminator::Jump(existing);
@@ -381,6 +508,10 @@ pub fn deobfuscate_function(
                     match arena.get(tgt).clone() {
                         Expr::Const(target_va) => {
                             br_resolved += 1;
+                            resolved_branches.push(ResolvedBranch {
+                                ins_addr: format!("{pc:#x}"),
+                                targets: vec![format!("{target_va:#x}")],
+                            });
                             let h = state.ctx_hash(&arena, cfg_opts.vpc_reg);
                             if let Some(&existing) = visited.get(&(target_va, h)) {
                                 block.term = Terminator::Jump(existing);
@@ -409,6 +540,10 @@ pub fn deobfuscate_function(
                                 (arena.get(t_expr).clone(), arena.get(f_expr).clone())
                             {
                                 br_resolved += 1;
+                                resolved_branches.push(ResolvedBranch {
+                                    ins_addr: format!("{pc:#x}"),
+                                    targets: vec![format!("{t1:#x}"), format!("{t2:#x}")],
+                                });
                                 let s_t = state.clone();
                                 let t_id = resolve_or_enqueue(
                                     t1,
@@ -455,32 +590,76 @@ pub fn deobfuscate_function(
                     }
                 }
                 BranchKind::Call { target } => {
-                    for arg_idx in 0..8u8 {
-                        let r = Reg::X(arg_idx);
-                        let cur = state.get_reg(r, &mut arena);
-                        let entry_reg = arena.reg(r);
-                        if cur != entry_reg {
-                            block.stmts.push(Stmt::AssignReg {
-                                reg: r,
-                                val: cur,
-                                width: 64,
-                            });
-                        }
-                    }
-                    let sym = image.symbol_at(target).map(str::to_string);
-                    let tgt_const = arena.const_u64(target);
-                    block.stmts.push(Stmt::Call {
-                        target: tgt_const,
-                        symbol: sym,
-                        ins_addr: pc,
-                    });
-                    let ret_val = arena.unknown(format!("call_ret_{pc:#x}"));
-                    state.set_reg(Reg::X(0), ret_val);
-                    let lr_val = arena.const_u64(pc.wrapping_add(4));
+                    let ret_addr = pc.wrapping_add(4);
+                    let lr_val = arena.const_u64(ret_addr);
                     state.set_reg(Reg::X(30), lr_val);
-                    pc = pc.wrapping_add(4);
+                    if can_inline_call(image, target, &state, cfg_opts) {
+                        inlined_calls += 1;
+                        block.stmts.push(Stmt::Comment(format!(
+                            "inline BL {:#x} @ {pc:#x} (depth {})",
+                            target,
+                            state.call_stack.len() + 1
+                        )));
+                        state.call_stack.push(CallFrame {
+                            ret_addr,
+                            callee_addr: target,
+                            insns_executed: 0,
+                        });
+                        *pc_visits.entry(target).or_insert(0) += 1;
+                        pc = target;
+                    } else {
+                        for arg_idx in 0..8u8 {
+                            let r = Reg::X(arg_idx);
+                            let cur = state.get_reg(r, &mut arena);
+                            let entry_reg = arena.reg(r);
+                            if cur != entry_reg {
+                                block.stmts.push(Stmt::AssignReg {
+                                    reg: r,
+                                    val: cur,
+                                    width: 64,
+                                });
+                            }
+                        }
+                        let sym = image.symbol_at(target).map(str::to_string);
+                        let tgt_const = arena.const_u64(target);
+                        block.stmts.push(Stmt::Call {
+                            target: tgt_const,
+                            symbol: sym,
+                            ins_addr: pc,
+                        });
+                        let ret_val = arena.unknown(format!("call_ret_{pc:#x}"));
+                        state.set_reg(Reg::X(0), ret_val);
+                        pc = ret_addr;
+                    }
                 }
                 BranchKind::IndirectCall(tgt_expr) => {
+                    let ret_addr = pc.wrapping_add(4);
+                    let lr_val = arena.const_u64(ret_addr);
+                    state.set_reg(Reg::X(30), lr_val);
+                    let tgt = state.eval_expr(tgt_expr, &mut arena, image, cfg_opts.simplify_mba);
+                    if let Expr::Const(target_va) = arena.get(tgt).clone() {
+                        if can_inline_call(image, target_va, &state, cfg_opts) {
+                            inlined_calls += 1;
+                            br_resolved += 1;
+                            resolved_branches.push(ResolvedBranch {
+                                ins_addr: format!("{pc:#x}"),
+                                targets: vec![format!("{target_va:#x}")],
+                            });
+                            block.stmts.push(Stmt::Comment(format!(
+                                "inline BLR {:#x} @ {pc:#x} (depth {})",
+                                target_va,
+                                state.call_stack.len() + 1
+                            )));
+                            state.call_stack.push(CallFrame {
+                                ret_addr,
+                                callee_addr: target_va,
+                                insns_executed: 0,
+                            });
+                            *pc_visits.entry(target_va).or_insert(0) += 1;
+                            pc = target_va;
+                            continue;
+                        }
+                    }
                     for arg_idx in 0..8u8 {
                         let r = Reg::X(arg_idx);
                         let cur = state.get_reg(r, &mut arena);
@@ -493,7 +672,6 @@ pub fn deobfuscate_function(
                             });
                         }
                     }
-                    let tgt = state.eval_expr(tgt_expr, &mut arena, image, cfg_opts.simplify_mba);
                     let sym = if let Expr::Const(va) = arena.get(tgt) {
                         image.symbol_at(*va).map(str::to_string)
                     } else {
@@ -506,11 +684,35 @@ pub fn deobfuscate_function(
                     });
                     let ret_val = arena.unknown(format!("icall_ret_{pc:#x}"));
                     state.set_reg(Reg::X(0), ret_val);
-                    let lr_val = arena.const_u64(pc.wrapping_add(4));
-                    state.set_reg(Reg::X(30), lr_val);
-                    pc = pc.wrapping_add(4);
+                    pc = ret_addr;
                 }
                 BranchKind::Ret => {
+                    if let Some(frame) = state.call_stack.pop() {
+                        let next_pc = frame.ret_addr;
+                        let h = state.ctx_hash(&arena, cfg_opts.vpc_reg);
+                        if let Some(&existing) = visited.get(&(next_pc, h)) {
+                            block.term = Terminator::Jump(existing);
+                            break;
+                        }
+                        let visits = pc_visits.get(&next_pc).copied().unwrap_or(0);
+                        if visits >= cfg_opts.max_unroll {
+                            let next_id = resolve_or_enqueue(
+                                next_pc,
+                                state,
+                                &arena,
+                                &mut visited,
+                                &mut first_block_for_pc,
+                                &mut pc_visits,
+                                &mut next_block_id,
+                                &mut queue,
+                            );
+                            block.term = Terminator::Jump(next_id);
+                            break;
+                        }
+                        *pc_visits.entry(next_pc).or_insert(0) += 1;
+                        pc = next_pc;
+                        continue;
+                    }
                     let x0_expr = state.get_reg(Reg::X(0), &mut arena);
                     if x0_expr != arena.reg(Reg::X(0)) {
                         block.stmts.push(Stmt::AssignReg {
@@ -533,6 +735,14 @@ pub fn deobfuscate_function(
     let graph = match export_format {
         Some("mermaid") => Some(to_mermaid(&cfg, &arena)),
         Some("dot") => Some(to_dot(&cfg, &arena)),
+        Some("idapython") => Some(to_idapython(
+            &cfg,
+            &arena,
+            &func_name,
+            cfg_opts.start_addr,
+            &resolved_branches,
+            &folded_predicates,
+        )),
         Some(other) => return Err(format!("Unsupported export format {other:?}")),
         None => None,
     };
@@ -547,6 +757,9 @@ pub fn deobfuscate_function(
         indirect_branches_resolved: br_resolved,
         indirect_branches_unresolved: br_unresolved,
         opaque_predicates_folded: opaque_folded,
+        inlined_calls,
+        resolved_branches,
+        folded_predicates,
         optimization: opt,
         elapsed_ms: t0.elapsed().as_millis(),
         pseudocode,

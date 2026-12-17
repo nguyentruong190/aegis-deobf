@@ -51,6 +51,13 @@ fn substitute_expr(
             let sa = substitute_expr(arena, addr, reg_env, temp_env, memo);
             arena.load(sa, bytes, signed)
         }
+        Expr::Intrinsic { op, args } => {
+            let new_args: Vec<ExprId> = args
+                .into_iter()
+                .map(|a| substitute_expr(arena, a, reg_env, temp_env, memo))
+                .collect();
+            arena.intrinsic(op, new_args)
+        }
     };
     memo.insert(id, out);
     out
@@ -211,16 +218,16 @@ fn dead_assignment_elimination(
     live_out_regs: &[Reg],
     stats: &mut OptStats,
 ) -> bool {
-    let mut exit_mask = 0u64;
+    let mut exit_mask = 0u128;
     for r in live_out_regs {
         exit_mask |= r.bit_mask();
     }
 
     let block_ids: Vec<u64> = cfg.blocks.keys().copied().collect();
-    let mut live_in: HashMap<u64, u64> = block_ids.iter().map(|&id| (id, 0u64)).collect();
-    let mut live_out: HashMap<u64, u64> = block_ids.iter().map(|&id| (id, 0u64)).collect();
+    let mut live_in: HashMap<u64, u128> = block_ids.iter().map(|&id| (id, 0u128)).collect();
+    let mut live_out: HashMap<u64, u128> = block_ids.iter().map(|&id| (id, 0u128)).collect();
 
-    // Fixed-point backward bitmask dataflow (u64 bitset per block).
+    // Fixed-point backward bitmask dataflow (u128 bitset per block).
     let mut df_changed = true;
     while df_changed {
         df_changed = false;
@@ -229,7 +236,7 @@ fn dead_assignment_elimination(
             let out_m = match &block.term {
                 Terminator::Ret => exit_mask,
                 term => {
-                    let mut m = 0u64;
+                    let mut m = 0u128;
                     for succ in CfgGraph::successors(term) {
                         m |= live_in.get(&succ).copied().unwrap_or(0);
                     }
@@ -262,10 +269,10 @@ fn dead_assignment_elimination(
                         cur |= arena.collect_regs(*addr) | arena.collect_regs(*val);
                     }
                     Stmt::Call { target, .. } => {
-                        // AAPCS64 call reads x0..x7 + sp and clobbers caller-saved registers.
+                        // AAPCS64 call reads x0..x7, v0..v7 + sp.
                         cur |= arena.collect_regs(*target) | Reg::Sp.bit_mask();
                         for r in 0..8 {
-                            cur |= Reg::X(r).bit_mask();
+                            cur |= Reg::X(r).bit_mask() | Reg::VLo(r).bit_mask() | Reg::VHi(r).bit_mask();
                         }
                     }
                     Stmt::Comment(_) => {}
@@ -279,7 +286,7 @@ fn dead_assignment_elimination(
     }
 
     // Parallel scan + rewrite per block based on converged live_out bitmasks.
-    let block_vec: Vec<(u64, super::BasicBlock, u64)> = cfg
+    let block_vec: Vec<(u64, super::BasicBlock, u128)> = cfg
         .blocks
         .iter()
         .map(|(&id, b)| (id, b.clone(), live_out[&id]))
@@ -331,7 +338,7 @@ fn dead_assignment_elimination(
                     Stmt::Call { target, .. } => {
                         live_regs |= arena.collect_regs(*target) | Reg::Sp.bit_mask();
                         for r in 0..8 {
-                            live_regs |= Reg::X(r).bit_mask();
+                            live_regs |= Reg::X(r).bit_mask() | Reg::VLo(r).bit_mask() | Reg::VHi(r).bit_mask();
                         }
                         arena.collect_temps(*target, &mut live_temps);
                         kept_rev.push(stmt.clone());

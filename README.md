@@ -4,15 +4,17 @@ MCP (Model Context Protocol) server for **[PUSHAN](https://github.com/sefcom/pus
 
 `pushan-mcp` bridges AI reverse-engineering agents with both:
 1. **Upstream PUSHAN (`angr.analyses.VMDeobfuscation` + `pushan-eval`)** for x86/x86_64 Windows/Linux VMP/Themida/Tigress/CTF targets.
-2. **Native Rust `pushan-arm64`** (`yaxpeax-arm` + `goblin` + `egg` e-graph + `rayon`) for fast, trace-free ARM64 MBA simplification, CFF deflattening, indirect `BR` dispatcher / custom VM recovery, and whole-binary recon on Android `.so` and iOS Mach-O binaries.
+2. **Native Rust `pushan-arm64`** (`yaxpeax-arm` + `goblin` + `egg` e-graph + `batsat` CDCL + `rayon`) for fast, trace-free ARM64 MBA simplification, non-linear opaque-predicate proving, NEON/Crypto lifting, inter-procedural `BL` inlining, runtime snapshot overlays, CFF deflattening, indirect `BR` / custom VM recovery, IDAPython export, and whole-binary recon on Android `.so` and iOS Mach-O binaries.
 
 ## Features
 
-- **Native Rust `pushan-arm64` engine (Android ELF `.so` & iOS Mach-O ARM64)**:
+- **Native Rust `pushan-arm64` engine (`v0.4.0`, Android ELF `.so` & iOS Mach-O ARM64)**:
   - Loads ELF64 AArch64 (`.so`, `PT_LOAD`, `.dynsym`/`.symtab`, `.rela.plt`) and Mach-O 64-bit / FAT universal ARM64 slices via `goblin`.
-  - Parallel `rayon` whole-binary recon ranking `BR xN` VM dispatchers, `CSEL` switch selectors, MBA density, and high-entropy bytecode sections.
-  - Trace-free abstract/symbolic execution resolving indirect `BR` dispatchers, CFF state variables, `CSEL` paths, and opaque predicates.
-  - `egg` e-graph 64-bit MBA & algebraic simplifier + block store-to-load forwarding + `u64`-bitmask backward DAE + `deobf_schema`-compatible `.json.gz` dump export.
+  - **Runtime memory overlays & snapshot manifests**: Override static `.so`/Mach-O regions with runtime decrypted dumps (`--mem-overlay VA:FILE`, `--snapshot snapshot.json`).
+  - **Bounded inter-procedural `BL`/`BLR` inlining**: Inline internal helpers (`--inline-depth`, `--max-inline-insns`) while skipping PLT/import stubs.
+  - **NEON/SIMD (`v0..v31`) & ARMv8 Crypto lifting**: Models `FMOV`, `UMOV`/`SMOV`, `INS`, `DUP`, `MOVI`, SIMD `LDR`/`STR`/`LDP`/`STP` (`B/H/S/D/Q`), bitwise vector ops, `PMULL`/`PMULL2`, `SHA1`/`SHA256`, and concrete FIPS-197 `AESE`/`AESD`/`AESMC`/`AESIMC` evaluation.
+  - **3-tier pure-Rust SMT opaque predicate solver (`batsat`)**: Combines `KnownBits`, 4-variable bitwise truth-table synthesis, mod-16/mod-256 ring homomorphism checks, and full bit-blasted CDCL SAT solving.
+  - Parallel `rayon` whole-binary recon, `egg` e-graph MBA simplifier, `u128` backward DAE, `deobf_schema`-compatible `.json.gz` dumps, and safe-by-default **IDAPython (`ida_apply.py`)** script generation.
 - **Fast binary triage (`pushan_inspect_binary`)**: Streams SHA-256 and maps PE32/PE32+, ELF32/ELF64, and Mach-O 64/FAT via `mmap` + C-speed Shannon entropy, extracting PE **exports**, **TLS callbacks**, VMProtect/Themida/UPX markers, and ARM64/x86 defaults.
 - **Preset & hook script generation**: Builds validated PUSHAN `script.py` runners (`vmp`, `vmp_ultra`, `themida`, `themida_tiger`, `ctf`, `tigress`, `android_arm64`, `custom`).
 - **Persistent async job runner**: Concurrent job limits, `wait_sec` fast return, O(1) EOF log tailing, PUSHAN stage progress parsing, `job_meta.json` persistence, and Docker resource limits (`--memory`/`--cpus`/`--network`).
@@ -73,15 +75,16 @@ To run upstream x86 PUSHAN jobs, also build the official [sefcom/pushan](https:/
 | `PUSHAN_JOBS_DIR` | `<tempdir>/pushan_mcp_jobs` | Directory where job workdirs, `job_meta.json`, scripts, and logs are stored |
 | `PUSHAN_MAX_CONCURRENT_JOBS` | `2` | Maximum simultaneous running jobs |
 
-## Available Tools (15)
+## Available Tools (16)
 
 | Tool | Purpose |
 | --- | --- |
 | `pushan_health` | Probe local, Docker, WSL, and native Rust `pushan-arm64` readiness |
 | `pushan_inspect_binary` | Parse PE/ELF/Mach-O headers, section entropies, PE exports & TLS callbacks |
 | `pushan_arm64_recon` | Parallel Rust scan of Android `.so` / iOS Mach-O ARM64 for VM dispatchers, CFF, and MBA hotspots |
-| `pushan_arm64_deobfuscate` | Trace-free Rust ARM64 deobfuscation (MBA e-graph, CFF/VM `BR` resolution, DAE, `.json.gz` dump) |
+| `pushan_arm64_deobfuscate` | Trace-free Rust ARM64 deobfuscation (overlays, `BL` inlining, NEON/crypto, MBA/SMT, IDAPython export, `.json.gz` dump) |
 | `pushan_arm64_simplify_mba` | Simplify 64-bit MBA expressions via Rust `egg` e-graph engine |
+| `pushan_arm64_prove_predicate` | Prove bitvector predicates (`KnownBits` + truth-table + `batsat` CDCL SAT bit-blaster) |
 | `pushan_list_samples` | Browse `PUSHAN_REPO_DIR/samples/` or built-in upstream catalog |
 | `pushan_read_sample` | Read a sample's `script.py`, reference C output, or file listing |
 | `pushan_generate_script` | Generate PUSHAN `script.py` with presets, hooks, prototypes, and initial regs |

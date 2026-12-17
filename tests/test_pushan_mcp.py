@@ -610,7 +610,9 @@ def _build_arm64_elf_so(path: Path) -> Path:
     return path
 
 
-def test_mcp_server_15_tools_and_arm64_rust_integration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_mcp_server_16_tools_and_arm64_rust_integration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import ast
+
     listed = server.mcp.list_tools()
     tools = asyncio.run(listed) if inspect.isawaitable(listed) else listed
     tool_names = {t.name for t in tools}
@@ -620,6 +622,7 @@ def test_mcp_server_15_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
         "pushan_arm64_recon",
         "pushan_arm64_deobfuscate",
         "pushan_arm64_simplify_mba",
+        "pushan_arm64_prove_predicate",
         "pushan_list_samples",
         "pushan_read_sample",
         "pushan_generate_script",
@@ -646,9 +649,16 @@ def test_mcp_server_15_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
     assert health["configured_backend"] == "local"
     assert health["backends"]["arm64_rust_engine"]["available"] is True
 
-    # Real Rust MBA e-graph simplification via MCP
+    # Real Rust MBA e-graph simplification & batsat SMT proving via MCP
     mba_res = server.pushan_arm64_simplify_mba("(x ^ y) + 2 * (x & y)")
     assert mba_res["simplified"] == "x + y"
+
+    smt_true = server.pushan_arm64_prove_predicate("((x * (x + 1)) & 1) == 0")
+    assert smt_true["verdict"] == "always_true"
+    smt_mod = server.pushan_arm64_prove_predicate("7 * y * y - 1 != x * x")
+    assert smt_mod["verdict"] == "always_true"
+    smt_unk = server.pushan_arm64_prove_predicate("(x ^ y) == 0x1234")
+    assert smt_unk["verdict"] == "unknown"
 
     # Real Rust ELF64 AArch64 .so recon + deobfuscate + dump_reader interop
     so_path = _build_arm64_elf_so(tmp_path / "libmock_arm64.so")
@@ -661,13 +671,42 @@ def test_mcp_server_15_tools_and_arm64_rust_integration(monkeypatch: pytest.Monk
     assert recon_res["platform"] == "android_elf_arm64"
     assert recon_res["total_instructions_scanned"] >= 9
 
-    arm64_deobf = server.pushan_arm64_deobfuscate(str(so_path), start_addr="0x10000", export_format="mermaid")
+    arm64_deobf = server.pushan_arm64_deobfuscate(
+        str(so_path),
+        start_addr="0x10000",
+        export_format="mermaid",
+        emit_ida_script=True,
+    )
     assert arm64_deobf["blocks_recovered"] == 1
     assert "(x0 + x1)" in arm64_deobf["pseudocode"]
     assert "0xdead" not in arm64_deobf["pseudocode"]
+    ida_path = Path(arm64_deobf["ida_script_path"])
+    assert ida_path.is_file()
+    ida_src = ida_path.read_text(encoding="utf-8")
+    ast.parse(ida_src)
+    assert "APPLY_PATCHES = False" in ida_src
+    assert "ida_xref.add_cref" in ida_src
     arm64_jid = arm64_deobf["job_id"]
     assert "(x0 + x1)" in server.pushan_read_decompiled(arm64_jid)["content"]
     assert server.pushan_inspect_deobf_dump(arm64_jid)["producer"]["tool"] == "pushan-arm64"
+
+    # Runtime overlay manifest test through MCP tool
+    ov_bin = tmp_path / "ov_patch.bin"
+    # Replace code at 0x10000 with: movz x0, #0x42; ret -> returns 0x42
+    ov_bin.write_bytes(
+        int(0xD280_0840).to_bytes(4, "little") + int(0xD65F_03C0).to_bytes(4, "little")
+    )
+    snap_json = tmp_path / "snap.json"
+    snap_json.write_text(
+        json.dumps({"regions": [{"va": "0x10000", "file": "ov_patch.bin", "readonly": True, "executable": True}]}),
+        encoding="utf-8",
+    )
+    ov_deobf = server.pushan_arm64_deobfuscate(
+        str(so_path),
+        start_addr="0x10000",
+        snapshot_path=str(snap_json),
+    )
+    assert "0x42" in ov_deobf["pseudocode"]
 
     sample_meta = server.pushan_read_sample("just_if_vmp")
     assert sample_meta["preset"] == "vmp"

@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand};
 
 use pushan_arm64::engine::cfg_recovery::{deobfuscate_function, DeobfConfig};
 use pushan_arm64::engine::recon::recon_binary;
-use pushan_arm64::ir::export::write_deobf_dump_gz;
+use pushan_arm64::ir::export::{to_idapython, write_deobf_dump_gz};
 use pushan_arm64::ir::mba::simplify_mba_str;
+use pushan_arm64::ir::smt::prove_predicate_str;
 use pushan_arm64::ir::Reg;
 use pushan_arm64::loader::BinaryImage;
 
@@ -60,6 +61,18 @@ enum Command {
         no_mba: bool,
         #[arg(long)]
         base_addr: Option<String>,
+        #[arg(long = "mem-overlay")]
+        mem_overlays: Vec<String>,
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        inline_depth: usize,
+        #[arg(long, default_value_t = 64)]
+        max_inline_insns: usize,
+        #[arg(long, default_value_t = false)]
+        no_smt: bool,
+        #[arg(long)]
+        ida_script: Option<PathBuf>,
         #[arg(long)]
         output_dir: Option<PathBuf>,
         #[arg(long)]
@@ -71,16 +84,25 @@ enum Command {
     SimplifyMba {
         expr: String,
     },
+    /// Prove whether a bitvector predicate is always true, always false, or satisfiable via KnownBits + truth-table + batsat CDCL.
+    ProvePredicate {
+        expr: String,
+        #[arg(long, default_value_t = 64)]
+        width: u8,
+    },
 }
 
 fn parse_u64_addr(raw: &str) -> Result<u64, String> {
-    let t = raw.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex address {raw:?}: {e}"))
-    } else {
-        t.parse::<u64>()
-            .map_err(|e| format!("invalid integer address {raw:?}: {e}"))
-    }
+    BinaryImage::parse_addr_u64(raw).map_err(|e| e.to_string())
+}
+
+fn parse_mem_overlay_arg(raw: &str) -> Result<(u64, PathBuf), String> {
+    let (va_s, path_s) = raw
+        .split_once(':')
+        .or_else(|| raw.split_once('='))
+        .ok_or_else(|| format!("expected VA:PATH for --mem-overlay, got {raw:?}"))?;
+    let va = parse_u64_addr(va_s)?;
+    Ok((va, PathBuf::from(path_s.trim())))
 }
 
 fn parse_reg_kv(raw: &str) -> Result<(Reg, u64), String> {
@@ -127,18 +149,36 @@ fn run() -> Result<(), String> {
             max_blocks,
             no_mba,
             base_addr,
+            mem_overlays,
+            snapshot,
+            inline_depth,
+            max_inline_insns,
+            no_smt,
+            ida_script,
             output_dir,
             dump_gz,
             export_format,
         } => {
             let base = base_addr.as_deref().map(parse_u64_addr).transpose()?;
-            let image = BinaryImage::from_file(&binary, base).map_err(|e| e.to_string())?;
+            let mut image = BinaryImage::from_file(&binary, base).map_err(|e| e.to_string())?;
+            let mut parsed_regs = Vec::new();
+            if let Some(ref snap_path) = snapshot {
+                let loaded = image.load_snapshot_manifest(snap_path).map_err(|e| e.to_string())?;
+                for (rk, rv) in loaded.init_regs {
+                    if let Some(reg) = Reg::from_name(&rk) {
+                        parsed_regs.push((reg, rv));
+                    }
+                }
+            }
+            for ov in mem_overlays {
+                let (va, path) = parse_mem_overlay_arg(&ov)?;
+                image.load_overlay_file(va, path, true, true).map_err(|e| e.to_string())?;
+            }
             let start = parse_u64_addr(&start_addr)?;
             let mut stops = HashSet::new();
             for s in stop_addrs {
                 stops.insert(parse_u64_addr(&s)?);
             }
-            let mut parsed_regs = Vec::new();
             for kv in init_regs {
                 parsed_regs.push(parse_reg_kv(&kv)?);
             }
@@ -156,6 +196,9 @@ fn run() -> Result<(), String> {
                 max_unroll,
                 max_blocks,
                 simplify_mba: !no_mba,
+                inline_depth,
+                max_inline_insns,
+                use_smt: !no_smt,
                 func_name: None,
             };
 
@@ -163,6 +206,7 @@ fn run() -> Result<(), String> {
 
             let mut dump_written: Option<String> = None;
             let mut decomp_written: Option<String> = None;
+            let mut ida_written: Option<String> = None;
 
             if let Some(ref out_dir) = output_dir {
                 fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -180,6 +224,38 @@ fn run() -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     dump_written = Some(auto_dump.to_string_lossy().into_owned());
                 }
+                if export_format.as_deref() == Some("idapython") && ida_script.is_none() {
+                    let auto_ida = out_dir.join("ida_apply.py");
+                    let script_body = outcome.report.graph.clone().unwrap_or_else(|| {
+                        to_idapython(
+                            &outcome.cfg,
+                            &outcome.arena,
+                            &outcome.report.func_name,
+                            cfg_opts.start_addr,
+                            &outcome.report.resolved_branches,
+                            &outcome.report.folded_predicates,
+                        )
+                    });
+                    fs::write(&auto_ida, script_body).map_err(|e| e.to_string())?;
+                    ida_written = Some(auto_ida.to_string_lossy().into_owned());
+                }
+            }
+            if let Some(ref ipath) = ida_script {
+                if let Some(parent) = ipath.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                }
+                let script_body = to_idapython(
+                    &outcome.cfg,
+                    &outcome.arena,
+                    &outcome.report.func_name,
+                    cfg_opts.start_addr,
+                    &outcome.report.resolved_branches,
+                    &outcome.report.folded_predicates,
+                );
+                fs::write(ipath, script_body).map_err(|e| e.to_string())?;
+                ida_written = Some(ipath.to_string_lossy().into_owned());
             }
             if let Some(ref dpath) = dump_gz {
                 if let Some(parent) = dpath.parent() {
@@ -196,11 +272,16 @@ fn run() -> Result<(), String> {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("decompiled_path".to_string(), serde_json::json!(decomp_written));
                 obj.insert("dump_gz_path".to_string(), serde_json::json!(dump_written));
+                obj.insert("ida_script_path".to_string(), serde_json::json!(ida_written));
             }
             println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
         }
         Command::SimplifyMba { expr } => {
             let res = simplify_mba_str(&expr)?;
+            println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
+        }
+        Command::ProvePredicate { expr, width } => {
+            let res = prove_predicate_str(&expr, width)?;
             println!("{}", serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?);
         }
     }

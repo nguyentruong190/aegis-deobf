@@ -119,6 +119,7 @@ pub fn load_elf64_arm64(path: String, data: Vec<u8>) -> Result<BinaryImage, Load
         symbols,
         addr_to_sym: got_names,
         extra_ro_ranges: Vec::new(),
+        overlays: Vec::new(),
     };
     for sym in &image.symbols {
         if sym.vaddr != 0 && !sym.name.is_empty() {

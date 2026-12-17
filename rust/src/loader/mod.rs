@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod elf;
@@ -104,6 +104,43 @@ pub struct SymbolView {
 }
 
 #[derive(Debug, Clone)]
+pub struct MemOverlay {
+    pub vaddr: u64,
+    pub bytes: Vec<u8>,
+    pub readonly: bool,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnapshotRegionSpec {
+    pub va: String,
+    pub file: String,
+    #[serde(default)]
+    pub readonly: Option<bool>,
+    #[serde(default)]
+    pub executable: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SnapshotManifest {
+    #[serde(default)]
+    pub base_addr: Option<String>,
+    #[serde(default)]
+    pub init_regs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub regions: Vec<SnapshotRegionSpec>,
+    #[serde(default)]
+    pub ro_ranges: Vec<[String; 2]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedSnapshot {
+    pub overlays_loaded: usize,
+    pub init_regs: Vec<(String, u64)>,
+    pub base_addr: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BinaryImage {
     pub path: String,
     pub platform: Platform,
@@ -117,6 +154,7 @@ pub struct BinaryImage {
     pub symbols: Vec<Symbol>,
     pub addr_to_sym: BTreeMap<u64, String>,
     pub extra_ro_ranges: Vec<(u64, u64)>,
+    pub overlays: Vec<MemOverlay>,
 }
 
 impl BinaryImage {
@@ -175,6 +213,7 @@ impl BinaryImage {
                 symbols: Vec::new(),
                 addr_to_sym: BTreeMap::new(),
                 extra_ro_ranges: Vec::new(),
+                overlays: Vec::new(),
                 data,
             });
         }
@@ -207,7 +246,133 @@ impl BinaryImage {
         None
     }
 
+    pub fn parse_addr_u64(s: &str) -> Result<u64, LoaderError> {
+        let trimmed = s.trim();
+        let val = if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+            let clean = hex.replace('_', "");
+            u64::from_str_radix(&clean, 16)
+        } else {
+            let clean = trimmed.replace('_', "");
+            clean.parse::<u64>()
+        };
+        val.map_err(|e| LoaderError::Parse(format!("invalid address '{s}': {e}")))
+    }
+
+    pub fn rebase(&mut self, new_base: u64) {
+        if new_base == self.base_addr {
+            return;
+        }
+        let delta = new_base.wrapping_sub(self.base_addr);
+        self.base_addr = new_base;
+        if let Some(ref mut ep) = self.entry_point {
+            *ep = ep.wrapping_add(delta);
+        }
+        for seg in &mut self.segments {
+            seg.vaddr = seg.vaddr.wrapping_add(delta);
+        }
+        for sec in &mut self.sections {
+            sec.vaddr = sec.vaddr.wrapping_add(delta);
+        }
+        for sym in &mut self.symbols {
+            if sym.vaddr != 0 {
+                sym.vaddr = sym.vaddr.wrapping_add(delta);
+            }
+        }
+        for (lo, hi) in &mut self.extra_ro_ranges {
+            *lo = lo.wrapping_add(delta);
+            *hi = hi.wrapping_add(delta);
+        }
+        let shifted: BTreeMap<u64, String> = self
+            .addr_to_sym
+            .iter()
+            .map(|(&k, v)| (k.wrapping_add(delta), v.clone()))
+            .collect();
+        self.addr_to_sym = shifted;
+    }
+
+    pub fn add_overlay(&mut self, vaddr: u64, bytes: Vec<u8>, readonly: bool, executable: bool) {
+        self.overlays.push(MemOverlay {
+            vaddr,
+            bytes,
+            readonly,
+            executable,
+        });
+    }
+
+    pub fn load_overlay_file(
+        &mut self,
+        vaddr: u64,
+        file_path: impl AsRef<Path>,
+        readonly: bool,
+        executable: bool,
+    ) -> Result<(), LoaderError> {
+        let bytes = fs::read(file_path)?;
+        self.add_overlay(vaddr, bytes, readonly, executable);
+        Ok(())
+    }
+
+    pub fn load_snapshot_manifest(
+        &mut self,
+        manifest_path: impl AsRef<Path>,
+    ) -> Result<LoadedSnapshot, LoaderError> {
+        let path = manifest_path.as_ref();
+        let text = fs::read_to_string(path)?;
+        let manifest: SnapshotManifest =
+            serde_json::from_str(&text).map_err(|e| LoaderError::Parse(format!("invalid snapshot JSON: {e}")))?;
+
+        let base_addr = match &manifest.base_addr {
+            Some(s) if !s.trim().is_empty() => {
+                let va = Self::parse_addr_u64(s)?;
+                if self.platform != Platform::RawArm64 {
+                    self.rebase(va);
+                }
+                Some(va)
+            }
+            _ => None,
+        };
+
+        for [lo_s, hi_s] in &manifest.ro_ranges {
+            let lo = Self::parse_addr_u64(lo_s)?;
+            let hi = Self::parse_addr_u64(hi_s)?;
+            self.extra_ro_ranges.push((lo, hi));
+        }
+
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut loaded = 0usize;
+        for reg in &manifest.regions {
+            let va = Self::parse_addr_u64(&reg.va)?;
+            let p = Path::new(&reg.file);
+            let full_path = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            };
+            let readonly = reg.readonly.unwrap_or(true);
+            let executable = reg.executable.unwrap_or(true);
+            self.load_overlay_file(va, &full_path, readonly, executable)?;
+            loaded += 1;
+        }
+
+        let mut init_regs = Vec::with_capacity(manifest.init_regs.len());
+        for (k, v) in &manifest.init_regs {
+            init_regs.push((k.clone(), Self::parse_addr_u64(v)?));
+        }
+
+        Ok(LoadedSnapshot {
+            overlays_loaded: loaded,
+            init_regs,
+            base_addr,
+        })
+    }
+
     pub fn read_bytes(&self, vaddr: u64, len: usize) -> Option<&[u8]> {
+        for ov in self.overlays.iter().rev() {
+            let end = ov.vaddr.saturating_add(ov.bytes.len() as u64);
+            if vaddr >= ov.vaddr && vaddr.checked_add(len as u64).is_some_and(|e| e <= end) {
+                let off = (vaddr - ov.vaddr) as usize;
+                return Some(&ov.bytes[off..off + len]);
+            }
+        }
         let (off, avail) = self.vaddr_to_file_offset(vaddr)?;
         if avail < len {
             return None;
@@ -240,6 +405,12 @@ impl BinaryImage {
                 return true;
             }
         }
+        for ov in self.overlays.iter().rev() {
+            let end = ov.vaddr.saturating_add(ov.bytes.len() as u64);
+            if vaddr >= ov.vaddr && vaddr < end {
+                return ov.readonly;
+            }
+        }
         for seg in &self.segments {
             if vaddr >= seg.vaddr && vaddr < seg.vaddr.saturating_add(seg.mem_size) {
                 return seg.readable && !seg.writable;
@@ -249,6 +420,12 @@ impl BinaryImage {
     }
 
     pub fn is_executable(&self, vaddr: u64) -> bool {
+        for ov in self.overlays.iter().rev() {
+            let end = ov.vaddr.saturating_add(ov.bytes.len() as u64);
+            if vaddr >= ov.vaddr && vaddr < end {
+                return ov.executable;
+            }
+        }
         for seg in &self.segments {
             if vaddr >= seg.vaddr && vaddr < seg.vaddr.saturating_add(seg.mem_size) {
                 return seg.executable;

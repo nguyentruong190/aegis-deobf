@@ -4,22 +4,27 @@ use std::fmt;
 pub mod export;
 pub mod mba;
 pub mod passes;
+pub mod smt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Reg {
     X(u8),
+    VLo(u8),
+    VHi(u8),
     Sp,
     Pc,
     Flags,
 }
 
 impl Reg {
-    pub fn bit_mask(self) -> u64 {
+    pub fn bit_mask(self) -> u128 {
         match self {
-            Reg::X(n) if n < 31 => 1u64 << n,
-            Reg::Sp => 1u64 << 31,
-            Reg::Pc => 1u64 << 32,
-            Reg::Flags => 1u64 << 33,
+            Reg::X(n) if n < 31 => 1u128 << n,
+            Reg::Sp => 1u128 << 31,
+            Reg::Pc => 1u128 << 32,
+            Reg::Flags => 1u128 << 33,
+            Reg::VLo(n) if n < 32 => 1u128 << (34 + n),
+            Reg::VHi(n) if n < 32 => 1u128 << (66 + n),
             _ => 0,
         }
     }
@@ -40,7 +45,27 @@ impl Reg {
                     None
                 }
             }
-            _ => None,
+            _ => {
+                if let Some(rest) = lower.strip_prefix('v') {
+                    if let Some(num_s) = rest.strip_suffix("_lo") {
+                        let idx: u8 = num_s.parse().ok()?;
+                        return (idx < 32).then_some(Reg::VLo(idx));
+                    }
+                    if let Some(num_s) = rest.strip_suffix("_hi") {
+                        let idx: u8 = num_s.parse().ok()?;
+                        return (idx < 32).then_some(Reg::VHi(idx));
+                    }
+                    if let Ok(idx) = rest.parse::<u8>() {
+                        return (idx < 32).then_some(Reg::VLo(idx));
+                    }
+                }
+                if let Some(rest) = lower.strip_prefix(['q', 'd', 's', 'h', 'b']) {
+                    if let Ok(idx) = rest.parse::<u8>() {
+                        return (idx < 32).then_some(Reg::VLo(idx));
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -49,6 +74,8 @@ impl fmt::Display for Reg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Reg::X(n) => write!(f, "x{n}"),
+            Reg::VLo(n) => write!(f, "v{n}_lo"),
+            Reg::VHi(n) => write!(f, "v{n}_hi"),
             Reg::Sp => write!(f, "sp"),
             Reg::Pc => write!(f, "pc"),
             Reg::Flags => write!(f, "nzcv"),
@@ -102,6 +129,7 @@ pub enum Expr {
     BinOp(BinOp, ExprId, ExprId),
     Select(ExprId, ExprId, ExprId),
     Load { addr: ExprId, bytes: u8, signed: bool },
+    Intrinsic { op: String, args: Vec<ExprId> },
     Unknown(String),
 }
 
@@ -148,6 +176,10 @@ impl ExprArena {
 
     pub fn load(&mut self, addr: ExprId, bytes: u8, signed: bool) -> ExprId {
         self.intern_raw(Expr::Load { addr, bytes, signed })
+    }
+
+    pub fn intrinsic(&mut self, op: impl Into<String>, args: Vec<ExprId>) -> ExprId {
+        self.intern_raw(Expr::Intrinsic { op: op.into(), args })
     }
 
     pub fn unop(&mut self, op: UnOp, x: ExprId) -> ExprId {
@@ -287,8 +319,8 @@ impl ExprArena {
         self.intern_raw(Expr::Select(cond, t_val, f_val))
     }
 
-    pub fn collect_regs(&self, id: ExprId) -> u64 {
-        fn rec(arena: &ExprArena, id: ExprId, memo: &mut HashMap<ExprId, u64>) -> u64 {
+    pub fn collect_regs(&self, id: ExprId) -> u128 {
+        fn rec(arena: &ExprArena, id: ExprId, memo: &mut HashMap<ExprId, u128>) -> u128 {
             if let Some(&m) = memo.get(&id) {
                 return m;
             }
@@ -298,6 +330,13 @@ impl ExprArena {
                 Expr::UnOp(_, a) | Expr::Load { addr: a, .. } => rec(arena, *a, memo),
                 Expr::BinOp(_, a, b) => rec(arena, *a, memo) | rec(arena, *b, memo),
                 Expr::Select(c, t, f) => rec(arena, *c, memo) | rec(arena, *t, memo) | rec(arena, *f, memo),
+                Expr::Intrinsic { args, .. } => {
+                    let mut m = 0u128;
+                    for &arg in args {
+                        m |= rec(arena, arg, memo);
+                    }
+                    m
+                }
             };
             memo.insert(id, mask);
             mask
@@ -324,6 +363,11 @@ impl ExprArena {
                     rec(arena, *c, seen, out);
                     rec(arena, *t, seen, out);
                     rec(arena, *f, seen, out);
+                }
+                Expr::Intrinsic { args, .. } => {
+                    for &arg in args {
+                        rec(arena, arg, seen, out);
+                    }
                 }
                 Expr::Const(_) | Expr::Reg(_) | Expr::Unknown(_) => {}
             }
@@ -406,6 +450,13 @@ impl ExprArena {
                         fmt_rec(arena, *t, depth + 1),
                         fmt_rec(arena, *f, depth + 1)
                     )
+                }
+                Expr::Intrinsic { op, args } => {
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|&a| fmt_rec(arena, a, depth + 1))
+                        .collect();
+                    format!("{op}({})", rendered.join(", "))
                 }
             }
         }

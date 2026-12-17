@@ -117,7 +117,13 @@ def _tail_text(path: Path, max_lines: int, max_bytes: int = 262144) -> str:
 
 def _discover_artifacts(workdir: Path) -> dict[str, Any]:
     artifacts: dict[str, Any] = {}
-    for name in ("last_decomp_result.c", "raw_ail_pickle.pickle", "inst_count.txt", "total_node_count"):
+    for name in (
+        "last_decomp_result.c",
+        "ida_apply.py",
+        "raw_ail_pickle.pickle",
+        "inst_count.txt",
+        "total_node_count",
+    ):
         candidate = workdir / name
         if candidate.is_file():
             artifacts[name] = str(candidate)
@@ -885,6 +891,11 @@ class JobManager:
         """Simplify a 64-bit MBA expression via the Rust egg e-graph engine."""
         return self._run_arm64_json(["simplify-mba", expr], timeout_sec=30)
 
+    def run_arm64_prove_predicate(self, expr: str, width: int = 64) -> dict[str, Any]:
+        """Prove bitvector predicate truth/unsat via KnownBits + truth-table + batsat CDCL."""
+        w = max(1, min(64, int(width)))
+        return self._run_arm64_json(["prove-predicate", expr, "--width", str(w)], timeout_sec=30)
+
     def run_arm64_deobfuscate(
         self,
         *,
@@ -898,7 +909,13 @@ class JobManager:
         max_blocks: int = 512,
         simplify_mba: bool = True,
         base_addr: str | None = None,
+        mem_overlays: list[str] | None = None,
+        snapshot_path: str | None = None,
+        inline_depth: int = 2,
+        max_inline_insns: int = 64,
+        use_smt: bool = True,
         export_format: str | None = None,
+        emit_ida_script: bool = False,
         save_artifacts: bool = True,
         timeout_sec: int = 120,
     ) -> dict[str, Any]:
@@ -906,6 +923,10 @@ class JobManager:
         resolved = Path(binary_path).resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"Target binary not found: {binary_path}")
+
+        eff_export = export_format
+        if emit_ida_script and not save_artifacts and not eff_export:
+            eff_export = "idapython"
 
         args = [
             "deobfuscate",
@@ -918,6 +939,10 @@ class JobManager:
             str(max(1, int(max_unroll))),
             "--max-blocks",
             str(max(1, int(max_blocks))),
+            "--inline-depth",
+            str(max(0, int(inline_depth))),
+            "--max-inline-insns",
+            str(max(1, int(max_inline_insns))),
         ]
         for sa in stop_addrs or []:
             args.extend(["--stop-addr", str(sa)])
@@ -927,10 +952,19 @@ class JobManager:
             args.extend(["--vpc-reg", vpc_reg])
         if not simplify_mba:
             args.append("--no-mba")
+        if not use_smt:
+            args.append("--no-smt")
         if base_addr:
             args.extend(["--base-addr", base_addr])
-        if export_format:
-            args.extend(["--export-format", export_format])
+        if snapshot_path:
+            snap_resolved = Path(snapshot_path).resolve()
+            if not snap_resolved.is_file():
+                raise FileNotFoundError(f"Snapshot manifest not found: {snapshot_path}")
+            args.extend(["--snapshot", str(snap_resolved)])
+        for ov in mem_overlays or []:
+            args.extend(["--mem-overlay", str(ov)])
+        if eff_export:
+            args.extend(["--export-format", eff_export])
 
         job_id: str | None = None
         workdir: Path | None = None
@@ -940,6 +974,8 @@ class JobManager:
             workdir = self.config.resolved_jobs_dir() / job_id
             workdir.mkdir(parents=True, exist_ok=True)
             args.extend(["--output-dir", str(workdir)])
+            if emit_ida_script:
+                args.extend(["--ida-script", str(workdir / "ida_apply.py")])
 
         result = self._run_arm64_json(args, timeout_sec=timeout_sec)
 

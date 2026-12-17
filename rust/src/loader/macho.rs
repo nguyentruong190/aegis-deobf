@@ -149,6 +149,7 @@ pub fn load_macho_arm64(path: String, data: Vec<u8>) -> Result<BinaryImage, Load
         symbols: meta.symbols,
         addr_to_sym: BTreeMap::new(),
         extra_ro_ranges: Vec::new(),
+        overlays: Vec::new(),
     };
     image.build_symbol_index();
     Ok(image)

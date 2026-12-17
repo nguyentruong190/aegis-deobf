@@ -360,11 +360,17 @@ def pushan_arm64_deobfuscate(
     max_blocks: int = 512,
     simplify_mba: bool = True,
     base_addr: str | None = None,
+    mem_overlays: list[str] | None = None,
+    snapshot_path: str | None = None,
+    inline_depth: int = 2,
+    max_inline_insns: int = 64,
+    use_smt: bool = True,
     export_format: str | None = None,
+    emit_ida_script: bool = False,
     save_artifacts: bool = True,
     timeout_sec: int = 120,
 ) -> dict[str, Any]:
-    """Run trace-free Rust ARM64 deobfuscation (MBA e-graph, CFF/VM BR resolution, DAE) and return IR/pseudocode."""
+    """Run trace-free Rust ARM64 deobfuscation (overlays, BL inlining, NEON/crypto, MBA/SMT pruning, IDAPython export)."""
     try:
         return _JOBS.run_arm64_deobfuscate(
             binary_path=binary_path,
@@ -377,7 +383,13 @@ def pushan_arm64_deobfuscate(
             max_blocks=max_blocks,
             simplify_mba=simplify_mba,
             base_addr=base_addr,
+            mem_overlays=mem_overlays,
+            snapshot_path=snapshot_path,
+            inline_depth=inline_depth,
+            max_inline_insns=max_inline_insns,
+            use_smt=use_smt,
             export_format=export_format,
+            emit_ida_script=emit_ida_script,
             save_artifacts=save_artifacts,
             timeout_sec=timeout_sec,
         )
@@ -390,6 +402,15 @@ def pushan_arm64_simplify_mba(expr: str) -> dict[str, Any]:
     """Simplify a 64-bit Mixed Boolean-Arithmetic expression using the Rust egg e-graph engine."""
     try:
         return _JOBS.run_arm64_simplify_mba(expr)
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def pushan_arm64_prove_predicate(expr: str, width: int = 64) -> dict[str, Any]:
+    """Prove whether a bitvector predicate is always true, always false, or satisfiable via KnownBits + truth-table + batsat CDCL."""
+    try:
+        return _JOBS.run_arm64_prove_predicate(expr, width=width)
     except Exception as exc:
         return _err(exc)
 
