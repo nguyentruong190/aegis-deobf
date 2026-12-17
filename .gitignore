@@ -1,0 +1,16 @@
+.venv/
+uv.lock
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.pushan_mcp_jobs/
+*.pickle
+logs/
+.coverage
+htmlcov/
+.DS_Store
+Thumbs.db

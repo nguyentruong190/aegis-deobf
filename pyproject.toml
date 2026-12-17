@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pushan-mcp"
+version = "0.1.0"
+description = "MCP server for PUSHAN (sefcom/pushan) — trace-free deobfuscation of virtualization-obfuscated binaries"
+readme = "README.md"
+license = { text = "BSD-2-Clause" }
+requires-python = ">=3.10"
+authors = [{ name = "nguyentruong190" }]
+keywords = ["mcp", "pushan", "angr", "deobfuscation", "vmprotect", "themida", "reverse-engineering"]
+dependencies = [
+    "mcp>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+pushan-mcp = "pushan_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pushan_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
