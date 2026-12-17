@@ -1,5 +1,6 @@
 .venv/
 uv.lock
+rust/target/
 __pycache__/
 *.py[cod]
 *$py.class

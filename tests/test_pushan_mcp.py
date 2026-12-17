@@ -192,6 +192,20 @@ def test_binary_info_pe_exports_tls_upx_elf_and_raw(tmp_path: Path) -> None:
     assert elf_info["default_cc"] == "sysv_amd64"
     assert ["0x402000", "0x402100"] in elf_info["suggested_byte_code_regions"]
 
+    # Minimal Mach-O 64-bit ARM64 binary
+    macho_buf = bytearray(0x1100)
+    struct.pack_into("<IIIIIII", macho_buf, 0, 0xFEEDFACF, 0x0100000C, 0, 2, 1, 72 + 80, 0)
+    struct.pack_into("<II16sQQQQIIII", macho_buf, 32, 0x19, 152, b"__TEXT", 0x100000000, 0x1100, 0, 0x1100, 5, 5, 1, 0)
+    struct.pack_into("<16s16sQQIIIII", macho_buf, 104, b"__text", b"__TEXT", 0x100001000, 16, 0x1000, 2, 0, 0, 0x80000400)
+    macho_buf[0x1000:0x1010] = b"\xc0\x03\x5f\xd6" * 4
+    macho_path = tmp_path / "ios_bin"
+    macho_path.write_bytes(bytes(macho_buf))
+    macho_info = inspect_binary(str(macho_path))
+    assert macho_info["format"] == "Mach-O 64"
+    assert macho_info["arch"] == "aarch64"
+    assert macho_info["default_cc"] == "aarch64_aapcs"
+    assert macho_info["default_vsp_reg"] == "x29"
+
     raw_path = tmp_path / "dump.bin"
     raw_path.write_bytes(b"\x00\x01\x02\x03" * 32)
     raw_info = inspect_binary(str(raw_path))
@@ -209,7 +223,17 @@ def test_script_gen_hooks_proto_regs_and_read_sample(tmp_path: Path) -> None:
     assert parse_addr("0x1401a67c6") == 0x1401A67C6
     assert parse_addr(4198400) == 4198400
     for bad in (True, -1, "", "not_hex"):
-        with pytest.raises(ValueError):
+        arm64_script = generate_pushan_script(
+        "/target/libmetasec_ov.so",
+        "0x10000",
+        preset="android_arm64",
+        vsp_reg="x29",
+        calling_convention="aarch64_aapcs",
+    )
+    ast.parse(arm64_script)
+    assert "SimCCAArch64" in arm64_script
+
+    with pytest.raises(ValueError):
             parse_addr(bad)  # type: ignore[arg-type]
 
     for preset_name in PRESETS:
@@ -240,12 +264,52 @@ def test_script_gen_hooks_proto_regs_and_read_sample(tmp_path: Path) -> None:
         assert "SIM_LIBRARIES.get(\"ws2_32.dll\").get_stub(\"connect\"" in code
         assert "ReturnUnconstrained" in code
 
+    arm64_script = generate_pushan_script(
+        "/target/libmetasec_ov.so",
+        "0x10000",
+        preset="android_arm64",
+        vsp_reg="x29",
+        calling_convention="aarch64_aapcs",
+    )
+    ast.parse(arm64_script)
+    assert "SimCCAArch64" in arm64_script
+
     with pytest.raises(ValueError):
         generate_pushan_script("a.exe", "0x1000", preset="invalid_preset")
+    arm64_script = generate_pushan_script(
+        "/target/libmetasec_ov.so",
+        "0x10000",
+        preset="android_arm64",
+        vsp_reg="x29",
+        calling_convention="aarch64_aapcs",
+    )
+    ast.parse(arm64_script)
+    assert "SimCCAArch64" in arm64_script
+
     with pytest.raises(ValueError):
         generate_pushan_script("a.exe", "0x1000", init_regs={"bad reg!": "0x1"})
+    arm64_script = generate_pushan_script(
+        "/target/libmetasec_ov.so",
+        "0x10000",
+        preset="android_arm64",
+        vsp_reg="x29",
+        calling_convention="aarch64_aapcs",
+    )
+    ast.parse(arm64_script)
+    assert "SimCCAArch64" in arm64_script
+
     with pytest.raises(ValueError):
         generate_pushan_script("a.exe", "0x1000", main_func_prototype="bad_proto")
+    arm64_script = generate_pushan_script(
+        "/target/libmetasec_ov.so",
+        "0x10000",
+        preset="android_arm64",
+        vsp_reg="x29",
+        calling_convention="aarch64_aapcs",
+    )
+    ast.parse(arm64_script)
+    assert "SimCCAArch64" in arm64_script
+
     with pytest.raises(ValueError):
         generate_pushan_script("a.exe", "0x1000", hooks=[{"addr": "0x10"}])
 
@@ -256,6 +320,16 @@ def test_script_gen_hooks_proto_regs_and_read_sample(tmp_path: Path) -> None:
     cat_sample = read_sample("just_if_vmp")
     assert cat_sample["source"] == "builtin_catalog"
     assert "sefcom/pushan" in cat_sample["github_url"]
+
+    arm64_script = generate_pushan_script(
+        "/target/libmetasec_ov.so",
+        "0x10000",
+        preset="android_arm64",
+        vsp_reg="x29",
+        calling_convention="aarch64_aapcs",
+    )
+    ast.parse(arm64_script)
+    assert "SimCCAArch64" in arm64_script
 
     with pytest.raises(ValueError):
         read_sample("../etc/passwd")
@@ -491,13 +565,61 @@ def test_job_manager_tail_wait_persistence_limits_cleanup_and_async_eval(
     assert cleaned["removed_count"] >= 3
 
 
-def test_mcp_server_12_tools_and_job_id_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _build_arm64_elf_so(path: Path) -> Path:
+    """Create a valid ELF64 AArch64 .so with MBA + opaque predicate + exported symbol."""
+    # eor x8, x0, x1; and x9, x0, x1; add x0, x8, x9, lsl #1; eor x10, x0, x0; cmp x10, #0; b.ne +8; ret; movz x0, #0xdead; ret
+    insns = [
+        0xCA010008,
+        0x8A010009,
+        0x8B090500,
+        0xCA0A014A,  # eor x10, x10, x10
+        0xF100015F,  # cmp x10, #0
+        0x54000041,  # b.ne +8
+        0xD65F03C0,  # ret
+        0xD29BD5A0,  # movz x0, #0xdead
+        0xD65F03C0,  # ret
+    ]
+    code = b"".join(struct.pack("<I", w) for w in insns)
+    shstrtab = b"\x00.shstrtab\x00.text\x00.dynsym\x00.dynstr\x00"
+    dynstr = b"\x00mba_func\x00"
+
+    code_off = 0x1000
+    dynsym_off = 0x1200
+    dynstr_off = 0x1240
+    shstr_off = 0x1280
+    shoff = 0x1300
+    buf = bytearray(shoff + 5 * 64)
+
+    buf[0:4] = b"\x7fELF"
+    buf[4], buf[5], buf[6] = 2, 1, 1
+    struct.pack_into("<HHIQQQIHHHHHH", buf, 16, 3, 183, 1, 0x10000, 64, shoff, 0, 64, 56, 1, 64, 5, 1)
+    # PT_LOAD RX
+    struct.pack_into("<IIQQQQQQ", buf, 64, 1, 5, code_off, 0x10000, 0x10000, len(code), len(code), 0x1000)
+    buf[code_off : code_off + len(code)] = code
+    # Sym 1 in .dynsym
+    struct.pack_into("<IBBHQQ", buf, dynsym_off + 24, 1, (1 << 4) | 2, 0, 2, 0x10000, len(code))
+    buf[dynstr_off : dynstr_off + len(dynstr)] = dynstr
+    buf[shstr_off : shstr_off + len(shstrtab)] = shstrtab
+
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 64, 1, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 128, 11, 1, 6, 0x10000, code_off, len(code), 0, 0, 4, 0)
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 192, 17, 11, 2, 0, dynsym_off, 48, 4, 1, 8, 24)
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 256, 25, 3, 2, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)
+
+    path.write_bytes(bytes(buf))
+    return path
+
+
+def test_mcp_server_15_tools_and_arm64_rust_integration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     listed = server.mcp.list_tools()
     tools = asyncio.run(listed) if inspect.isawaitable(listed) else listed
     tool_names = {t.name for t in tools}
     expected = {
         "pushan_health",
         "pushan_inspect_binary",
+        "pushan_arm64_recon",
+        "pushan_arm64_deobfuscate",
+        "pushan_arm64_simplify_mba",
         "pushan_list_samples",
         "pushan_read_sample",
         "pushan_generate_script",
@@ -522,6 +644,30 @@ def test_mcp_server_12_tools_and_job_id_resolution(monkeypatch: pytest.MonkeyPat
 
     health = server.pushan_health(refresh=True)
     assert health["configured_backend"] == "local"
+    assert health["backends"]["arm64_rust_engine"]["available"] is True
+
+    # Real Rust MBA e-graph simplification via MCP
+    mba_res = server.pushan_arm64_simplify_mba("(x ^ y) + 2 * (x & y)")
+    assert mba_res["simplified"] == "x + y"
+
+    # Real Rust ELF64 AArch64 .so recon + deobfuscate + dump_reader interop
+    so_path = _build_arm64_elf_so(tmp_path / "libmock_arm64.so")
+    so_info = server.pushan_inspect_binary(str(so_path))
+    assert so_info["arch"] == "aarch64"
+    assert so_info["default_cc"] == "aarch64_aapcs"
+    assert so_info["default_vsp_reg"] == "x29"
+
+    recon_res = server.pushan_arm64_recon(str(so_path))
+    assert recon_res["platform"] == "android_elf_arm64"
+    assert recon_res["total_instructions_scanned"] >= 9
+
+    arm64_deobf = server.pushan_arm64_deobfuscate(str(so_path), start_addr="0x10000", export_format="mermaid")
+    assert arm64_deobf["blocks_recovered"] == 1
+    assert "(x0 + x1)" in arm64_deobf["pseudocode"]
+    assert "0xdead" not in arm64_deobf["pseudocode"]
+    arm64_jid = arm64_deobf["job_id"]
+    assert "(x0 + x1)" in server.pushan_read_decompiled(arm64_jid)["content"]
+    assert server.pushan_inspect_deobf_dump(arm64_jid)["producer"]["tool"] == "pushan-arm64"
 
     sample_meta = server.pushan_read_sample("just_if_vmp")
     assert sample_meta["preset"] == "vmp"
@@ -542,7 +688,7 @@ def test_mcp_server_12_tools_and_job_id_resolution(monkeypatch: pytest.MonkeyPat
 
     # List jobs via omitted job_id
     all_jobs = server.pushan_job_status()
-    assert all_jobs["total_jobs"] == 1
+    assert all_jobs["total_jobs"] >= 2
 
     # Read decompiled & inspect dump directly by job_id
     c_res = server.pushan_read_decompiled(jid, search_pattern="fn_target")

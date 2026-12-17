@@ -14,6 +14,8 @@ CALLING_CONVENTIONS: dict[str, str] = {
     "cdecl": "SimCCCdecl",
     "ms_fastcall": "SimCCMicrosoftFastcall",
     "stdcall": "SimCCStdcall",
+    "aarch64_aapcs": "SimCCAArch64",
+    "arm_aapcs": "SimCCARM",
 }
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -64,6 +66,13 @@ PRESETS: dict[str, dict[str, Any]] = {
         "use_ctf_vpc_finder": False,
         "allow_global_dead_ass_elim": True,
         "max_symbolizer_iterations": 3,
+    },
+    "android_arm64": {
+        "allow_global_dead_ass_elim": True,
+        "keep_sp_changes_dae": True,
+        "max_symbolizer_iterations": 3,
+        "constant_prop_level": 0,
+        "use_mem_vpc_finder": True,
     },
     "custom": {},
 }

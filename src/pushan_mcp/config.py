@@ -38,6 +38,7 @@ class PushanConfig:
     docker_memory: str = ""
     docker_cpus: str = ""
     docker_network: str = "none"
+    arm64_bin: str = ""
 
     def resolved_jobs_dir(self) -> Path:
         base = Path(self.jobs_dir) if self.jobs_dir else Path(tempfile.gettempdir()) / "pushan_mcp_jobs"
@@ -53,6 +54,7 @@ class PushanConfig:
             self.wsl_distro,
             self.repo_dir,
             self.jobs_dir,
+            self.arm64_bin,
         )
 
 
@@ -83,7 +85,26 @@ def load_config() -> PushanConfig:
         docker_memory=os.environ.get("PUSHAN_DOCKER_MEMORY", "").strip(),
         docker_cpus=os.environ.get("PUSHAN_DOCKER_CPUS", "").strip(),
         docker_network=os.environ.get("PUSHAN_DOCKER_NETWORK", "none").strip(),
+        arm64_bin=os.environ.get("PUSHAN_ARM64_BIN", "").strip(),
     )
+
+
+def find_arm64_bin(config: PushanConfig | None = None) -> str | None:
+    """Locate the compiled pushan-arm64 Rust engine binary."""
+    cfg = config or load_config()
+    if cfg.arm64_bin:
+        p = Path(cfg.arm64_bin)
+        if p.is_file():
+            return str(p.resolve())
+
+    exe_name = "pushan-arm64.exe" if os.name == "nt" else "pushan-arm64"
+    repo_root = Path(__file__).resolve().parents[2]
+    for profile in ("release", "debug"):
+        candidate = repo_root / "rust" / "target" / profile / exe_name
+        if candidate.is_file():
+            return str(candidate.resolve())
+
+    return shutil.which("pushan-arm64")
 
 
 def clear_environment_cache() -> None:
@@ -247,6 +268,7 @@ def detect_environment(
         effective_backend = None
 
     repo_exists = bool(cfg.repo_dir and Path(cfg.repo_dir).is_dir())
+    arm64_path = find_arm64_bin(cfg)
     recommendations: list[str] = []
     if effective_backend is None:
         recommendations.append(
@@ -273,6 +295,10 @@ def detect_environment(
             "local": local_info,
             "docker": docker_info,
             "wsl": wsl_info,
+            "arm64_rust_engine": {
+                "available": bool(arm64_path),
+                "binary": arm64_path,
+            },
         },
         "recommendations": recommendations,
     }

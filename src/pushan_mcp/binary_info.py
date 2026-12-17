@@ -406,14 +406,132 @@ def _parse_elf(data: Any, entropy_threshold: float) -> dict | None:
         sec.pop("va_start_int", None)
         sec.pop("va_end_int", None)
 
+    default_vsp = {"aarch64": "x29", "arm": "r11", "amd64": "rbp"}.get(arch_name, "ebp")
+    default_cc = {
+        "aarch64": "aarch64_aapcs",
+        "arm": "arm_aapcs",
+        "amd64": "sysv_amd64",
+    }.get(arch_name, "cdecl")
+
     return {
         "format": f"ELF{bits}",
         "arch": arch_name,
         "bits": inferred_bits,
         "endian": "little" if endian == "<" else "big",
         "entry_point": hex(e_entry) if e_entry else None,
-        "default_vsp_reg": "rbp" if inferred_bits == 64 else "ebp",
-        "default_cc": "sysv_amd64" if inferred_bits == 64 else "cdecl",
+        "default_vsp_reg": default_vsp,
+        "default_cc": default_cc,
+        "sections": sections,
+        **obf,
+    }
+
+
+def _parse_macho(data: Any, entropy_threshold: float) -> dict | None:
+    total_len = len(data)
+    if total_len < 32:
+        return None
+    magic_le = struct.unpack_from("<I", data, 0)[0]
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+
+    slice_off = 0
+    slice_len = total_len
+    is_fat = False
+
+    if magic_be in (0xCAFEBABE, 0xCAFEBABF):
+        is_fat = True
+        nfat = struct.unpack_from(">I", data, 4)[0]
+        entry_sz = 20 if magic_be == 0xCAFEBABE else 32
+        chosen = None
+        for idx in range(min(nfat, 16)):
+            off = 8 + idx * entry_sz
+            if off + entry_sz > total_len:
+                break
+            if magic_be == 0xCAFEBABE:
+                cputype, _, f_off, f_sz, _ = struct.unpack_from(">IIIII", data, off)
+            else:
+                cputype, _, f_off, f_sz, _, _ = struct.unpack_from(">IIQQII", data, off)
+            if cputype == 0x0100000C:
+                chosen = (int(f_off), int(f_sz))
+                break
+        if chosen is None:
+            return None
+        slice_off, slice_len = chosen
+        if slice_off + 32 > total_len:
+            return None
+        magic_le = struct.unpack_from("<I", data, slice_off)[0]
+
+    if magic_le not in (0xFEEDFACF, 0xCFFAEDFE):
+        return None
+    endian = "<" if magic_le == 0xFEEDFACF else ">"
+    _, cputype, _, _, ncmds, sizeofcmds, _ = struct.unpack_from(f"{endian}IIIIIII", data, slice_off)
+
+    arch_name = "aarch64" if cputype == 0x0100000C else f"macho_cpu(0x{cputype:x})"
+    sections: list[dict] = []
+    text_base = 0
+    entry_off: int | None = None
+    mv = memoryview(data)
+    cmd_pos = slice_off + 32
+    cmd_limit = min(total_len, cmd_pos + sizeofcmds)
+
+    for _ in range(min(ncmds, 256)):
+        if cmd_pos + 8 > cmd_limit:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", data, cmd_pos)
+        if cmdsize < 8 or cmd_pos + cmdsize > cmd_limit:
+            break
+        if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+            segname_raw, vmaddr, vmsize, fileoff, filesize, _, initprot, nsects, _ = struct.unpack_from(
+                f"{endian}16sQQQQIIII", data, cmd_pos + 8
+            )
+            segname = segname_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            if segname == "__TEXT":
+                text_base = vmaddr
+            sec_pos = cmd_pos + 72
+            for _ in range(min(nsects, 128)):
+                if sec_pos + 80 > cmd_pos + cmdsize:
+                    break
+                s_name_raw, s_seg_raw, s_addr, s_size, s_off, _, _, _, s_flags = struct.unpack_from(
+                    f"{endian}16s16sQQIIIII", data, sec_pos
+                )
+                s_name = s_name_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                s_seg = s_seg_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                abs_off = slice_off + s_off
+                raw_slice = mv[abs_off : min(total_len, abs_off + s_size)] if s_off > 0 and abs_off < total_len else b""
+                is_exec = bool((s_flags & 0x80000400) or (initprot & 0x4))
+                sections.append(
+                    {
+                        "name": f"{s_seg}.{s_name}",
+                        "va_start": hex(s_addr),
+                        "va_end": hex(s_addr + s_size),
+                        "va_start_int": s_addr,
+                        "va_end_int": s_addr + s_size,
+                        "virtual_size": s_size,
+                        "raw_size": len(raw_slice),
+                        "raw_offset": hex(abs_off),
+                        "executable": is_exec,
+                        "characteristics": hex(s_flags),
+                        "entropy": shannon_entropy(raw_slice),
+                    }
+                )
+                sec_pos += 80
+        elif cmd == 0x80000028 and cmdsize >= 24:  # LC_MAIN
+            entry_off = struct.unpack_from(f"{endian}Q", data, cmd_pos + 8)[0]
+
+        cmd_pos += cmdsize
+
+    obf = _detect_obfuscator(sections, entropy_threshold)
+    for sec in sections:
+        sec.pop("va_start_int", None)
+        sec.pop("va_end_int", None)
+
+    return {
+        "format": "Mach-O FAT (ARM64)" if is_fat else "Mach-O 64",
+        "arch": arch_name,
+        "bits": 64,
+        "endian": "little" if endian == "<" else "big",
+        "entry_point": hex(text_base + entry_off) if entry_off is not None and text_base else None,
+        "default_vsp_reg": "x29" if arch_name == "aarch64" else "rbp",
+        "default_cc": "aarch64_aapcs" if arch_name == "aarch64" else "sysv_amd64",
         "sections": sections,
         **obf,
     }
@@ -423,7 +541,7 @@ def _inspect_buffer(data: Any, base: dict, entropy_threshold: float) -> dict:
     file_ent, sampled = _file_entropy(data)
     base["file_entropy"] = file_ent
     base["entropy_sampled"] = sampled
-    parsed = _parse_pe(data, entropy_threshold) or _parse_elf(data, entropy_threshold)
+    parsed = _parse_pe(data, entropy_threshold) or _parse_elf(data, entropy_threshold) or _parse_macho(data, entropy_threshold)
     if parsed is None:
         return {
             **base,

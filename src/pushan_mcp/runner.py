@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-from .config import PushanConfig, detect_environment, load_config, win_to_wsl_path
+from .config import PushanConfig, detect_environment, find_arm64_bin, load_config, win_to_wsl_path
 from .dump_reader import parse_eval_output, parse_pushan_progress
 from .script_gen import generate_pushan_script
 
@@ -833,3 +833,138 @@ class JobManager:
             "stdout_tail": "\n".join(proc.stdout.splitlines()[-60:]),
             "stderr_tail": "\n".join(proc.stderr.splitlines()[-40:]),
         }
+
+    def _require_arm64_bin(self) -> str:
+        exe = find_arm64_bin(self.config)
+        if not exe:
+            raise FileNotFoundError(
+                "pushan-arm64 binary not found. Build it with `cd rust && cargo build --release` "
+                "or set PUSHAN_ARM64_BIN."
+            )
+        return exe
+
+    def _run_arm64_json(self, args: list[str], timeout_sec: int = 120) -> dict[str, Any]:
+        exe = self._require_arm64_bin()
+        proc = subprocess.run(
+            [exe, *args],
+            capture_output=True,
+            text=True,
+            timeout=max(5, int(timeout_sec)),
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            raise RuntimeError(f"pushan-arm64 failed: {err_msg}")
+        return json.loads(proc.stdout)
+
+    def run_arm64_recon(
+        self,
+        *,
+        binary_path: str,
+        min_entropy: float = 5.0,
+        max_candidates: int = 30,
+        base_addr: str | None = None,
+    ) -> dict[str, Any]:
+        """Scan an ELF64 AArch64 or Mach-O ARM64 binary in parallel using the Rust engine."""
+        resolved = Path(binary_path).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Target binary not found: {binary_path}")
+        args = [
+            "recon",
+            str(resolved),
+            "--min-entropy",
+            str(min_entropy),
+            "--max-candidates",
+            str(max(1, int(max_candidates))),
+        ]
+        if base_addr:
+            args.extend(["--base-addr", base_addr])
+        return self._run_arm64_json(args, timeout_sec=120)
+
+    def run_arm64_simplify_mba(self, expr: str) -> dict[str, Any]:
+        """Simplify a 64-bit MBA expression via the Rust egg e-graph engine."""
+        return self._run_arm64_json(["simplify-mba", expr], timeout_sec=30)
+
+    def run_arm64_deobfuscate(
+        self,
+        *,
+        binary_path: str,
+        start_addr: str,
+        stop_addrs: list[str] | None = None,
+        init_regs: dict[str, str] | None = None,
+        vpc_reg: str | None = None,
+        max_steps: int = 4000,
+        max_unroll: int = 64,
+        max_blocks: int = 512,
+        simplify_mba: bool = True,
+        base_addr: str | None = None,
+        export_format: str | None = None,
+        save_artifacts: bool = True,
+        timeout_sec: int = 120,
+    ) -> dict[str, Any]:
+        """Run trace-free ARM64 deobfuscation with the Rust engine and optionally persist artifacts."""
+        resolved = Path(binary_path).resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Target binary not found: {binary_path}")
+
+        args = [
+            "deobfuscate",
+            str(resolved),
+            "--start-addr",
+            str(start_addr),
+            "--max-steps",
+            str(max(1, int(max_steps))),
+            "--max-unroll",
+            str(max(1, int(max_unroll))),
+            "--max-blocks",
+            str(max(1, int(max_blocks))),
+        ]
+        for sa in stop_addrs or []:
+            args.extend(["--stop-addr", str(sa)])
+        for reg_name, reg_val in (init_regs or {}).items():
+            args.extend(["--init-reg", f"{reg_name}={reg_val}"])
+        if vpc_reg:
+            args.extend(["--vpc-reg", vpc_reg])
+        if not simplify_mba:
+            args.append("--no-mba")
+        if base_addr:
+            args.extend(["--base-addr", base_addr])
+        if export_format:
+            args.extend(["--export-format", export_format])
+
+        job_id: str | None = None
+        workdir: Path | None = None
+        started = time.time()
+        if save_artifacts:
+            job_id = uuid.uuid4().hex[:12]
+            workdir = self.config.resolved_jobs_dir() / job_id
+            workdir.mkdir(parents=True, exist_ok=True)
+            args.extend(["--output-dir", str(workdir)])
+
+        result = self._run_arm64_json(args, timeout_sec=timeout_sec)
+
+        if save_artifacts and job_id is not None and workdir is not None:
+            log_path = workdir / "mcp_run.log"
+            log_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            rec = JobRecord(
+                job_id=job_id,
+                kind="arm64_deobfuscate",
+                backend="rust_arm64",
+                workdir=workdir,
+                script_path=None,
+                command=[self._require_arm64_bin(), *args],
+                log_path=log_path,
+                timeout_sec=timeout_sec,
+                started_at=started,
+                finished_at=time.time(),
+                exit_code=0,
+                status="completed",
+            )
+            rec._done_event.set()
+            with self._lock:
+                self._jobs[job_id] = rec
+            self._save_meta(rec)
+            result["job_id"] = job_id
+            result["workdir"] = str(workdir)
+
+        return result

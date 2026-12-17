@@ -329,6 +329,71 @@ def pushan_evaluate_cfg(
         return _err(exc)
 
 
+@mcp.tool()
+def pushan_arm64_recon(
+    binary_path: str,
+    min_entropy: float = 5.0,
+    max_candidates: int = 30,
+    base_addr: str | None = None,
+) -> dict[str, Any]:
+    """Scan an Android ELF64 .so or iOS Mach-O ARM64 binary in parallel via Rust pushan-arm64."""
+    try:
+        return _JOBS.run_arm64_recon(
+            binary_path=binary_path,
+            min_entropy=min_entropy,
+            max_candidates=max_candidates,
+            base_addr=base_addr,
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def pushan_arm64_deobfuscate(
+    binary_path: str,
+    start_addr: str,
+    stop_addrs: list[str] | None = None,
+    init_regs: dict[str, str] | None = None,
+    vpc_reg: str | None = None,
+    max_steps: int = 4000,
+    max_unroll: int = 64,
+    max_blocks: int = 512,
+    simplify_mba: bool = True,
+    base_addr: str | None = None,
+    export_format: str | None = None,
+    save_artifacts: bool = True,
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    """Run trace-free Rust ARM64 deobfuscation (MBA e-graph, CFF/VM BR resolution, DAE) and return IR/pseudocode."""
+    try:
+        return _JOBS.run_arm64_deobfuscate(
+            binary_path=binary_path,
+            start_addr=start_addr,
+            stop_addrs=stop_addrs,
+            init_regs=init_regs,
+            vpc_reg=vpc_reg,
+            max_steps=max_steps,
+            max_unroll=max_unroll,
+            max_blocks=max_blocks,
+            simplify_mba=simplify_mba,
+            base_addr=base_addr,
+            export_format=export_format,
+            save_artifacts=save_artifacts,
+            timeout_sec=timeout_sec,
+        )
+    except Exception as exc:
+        return _err(exc)
+
+
+@mcp.tool()
+def pushan_arm64_simplify_mba(expr: str) -> dict[str, Any]:
+    """Simplify a 64-bit Mixed Boolean-Arithmetic expression using the Rust egg e-graph engine."""
+    try:
+        return _JOBS.run_arm64_simplify_mba(expr)
+    except Exception as exc:
+        return _err(exc)
+
+
 def main() -> None:
     """Run the pushan-mcp server over stdio."""
     mcp.run(transport="stdio")
